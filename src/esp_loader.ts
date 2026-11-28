@@ -203,6 +203,7 @@ export class ESPLoader extends EventTarget {
   __chipName: string | null = null;
   __chipRevision: number | null = null;
   __chipVariant: string | null = null;
+  __chipFeatures: string[] | null = null;
   _efuses = new Array(4).fill(0);
   _flashsize = 4 * 1024 * 1024;
   debug = false;
@@ -299,6 +300,18 @@ export class ESPLoader extends EventTarget {
       this._parent.chipVariant = value;
     } else {
       this.__chipVariant = value;
+    }
+  }
+
+  get chipFeatures(): string[] | null {
+    return this._parent ? this._parent.chipFeatures : this.__chipFeatures;
+  }
+
+  set chipFeatures(value: string[] | null) {
+    if (this._parent) {
+      this._parent.chipFeatures = value;
+    } else {
+      this.__chipFeatures = value;
     }
   }
 
@@ -597,6 +610,7 @@ export class ESPLoader extends EventTarget {
     // (MUST be done BEFORE loading stub)
     if (
       this.chipFamily === CHIP_FAMILY_ESP32P4 &&
+      this.chipRevision !== null &&
       this.chipRevision >= 301
     ) {
       await this.powerOnFlash();
@@ -651,6 +665,9 @@ export class ESPLoader extends EventTarget {
         ? ` (revision ${this.chipRevision})`
         : "";
     this.logger.log(`Connected to ${this.chipName}${revisionInfo}`);
+    if (this.chipFeatures) {
+      this.logger.log(`Features: ${this.chipFeatures.join(", ")}`);
+    }
     this.logger.debug(
       `Bootloader flash offset: 0x${FlAddr.flashOffs.toString(16)}`,
     );
@@ -663,6 +680,9 @@ export class ESPLoader extends EventTarget {
    * Detect chip type using GET_SECURITY_INFO (for newer chips) or magic value (for older chips)
    */
   async detectChip() {
+    this.chipVariant = null;
+    this.chipFeatures = null;
+
     try {
       // Try GET_SECURITY_INFO command first (ESP32-C3 and later)
       const securityInfo = await this.getSecurityInfo();
@@ -675,6 +695,10 @@ export class ESPLoader extends EventTarget {
 
         this.chipRevision = await this.getChipRevision();
         this.logger.debug(`${this.chipName} revision: ${this.chipRevision}`);
+
+        if (this.chipFamily === CHIP_FAMILY_ESP32S31) {
+          await this.detectEsp32S31Variant();
+        }
 
         if (
           this.chipFamily === CHIP_FAMILY_ESP32P4 &&
@@ -734,6 +758,10 @@ export class ESPLoader extends EventTarget {
 
     this.chipRevision = await this.getChipRevision();
     this.logger.debug(`${this.chipName} revision: ${this.chipRevision}`);
+
+    if (this.chipFamily === CHIP_FAMILY_ESP32S31) {
+      await this.detectEsp32S31Variant();
+    }
 
     if (this.chipFamily === CHIP_FAMILY_ESP32P4) {
       this.chipVariant = this.chipRevision >= 300 ? "rev300" : "rev0";
@@ -852,6 +880,47 @@ export class ESPLoader extends EventTarget {
   }
 
   /**
+   * Read the ESP32-S31 package and embedded PSRAM details from eFuse.
+   * The fields match esptool's ESP32-S31 chip description and feature report.
+   */
+  private async detectEsp32S31Variant(): Promise<void> {
+    const word3 = await this.readRegister(ESP32S31_EFUSE_BLOCK1_ADDR + 4 * 3);
+    const word4 = await this.readRegister(ESP32S31_EFUSE_BLOCK1_ADDR + 4 * 4);
+    const psramCapacity = (((word4 >>> 0) & 0x03) << 1) | ((word3 >>> 31) & 1);
+    const psramVendorId = (word4 >>> 4) & 0x03;
+    const temperatureCode = (word4 >>> 2) & 0x03;
+
+    const temperatureSuffix = temperatureCode === 1 ? "N" : "?";
+    const psramSuffix =
+      ({ 0: "", 1: "RV16", 2: "RV32" } as Record<number, string>)[
+        psramCapacity
+      ] ?? "RV?";
+    const variantName = `${temperatureSuffix}${psramSuffix}`;
+    this.chipVariant = variantName;
+    this.chipName = `${variantName.includes("?") ? "Unknown " : ""}ESP32-S31${variantName}`;
+
+    const psramFeatures: Record<number, string> = {
+      0: "No Embedded PSRAM",
+      1: "Embedded PSRAM 16MB",
+      2: "Embedded PSRAM 32MB",
+    };
+    const psramFeature =
+      psramFeatures[psramCapacity] ?? "Unknown Embedded PSRAM";
+    const psramVendor = ({ 1: "UniIC", 2: "AP" } as Record<number, string>)[
+      psramVendorId
+    ];
+    this.chipFeatures = [
+      "Wi-Fi 6",
+      "BT 5.4 (LE)",
+      "IEEE802.15.4",
+      "300MHz",
+      psramVendor && (psramCapacity === 1 || psramCapacity === 2)
+        ? `${psramFeature} (${psramVendor})`
+        : psramFeature,
+    ];
+  }
+
+  /**
    * Power on the flash chip for ESP32-P4 Rev 3.1 (301) and later revisions.
    * The flash chip is powered off by default on ECO6 and later revisions
    * when the default flash voltage changed from 1.8V to 3.3V.
@@ -864,7 +933,7 @@ export class ESPLoader extends EventTarget {
 
     const revision = this.chipRevision;
     // ECO6 (revision 301) and later need the flash power handling below.
-    if (revision < 301) {
+    if (revision === null || revision < 301) {
       return;
     }
 
@@ -4174,6 +4243,7 @@ export class ESPLoader extends EventTarget {
       const savedChipName = this.chipName;
       const savedChipRevision = this.chipRevision;
       const savedChipVariant = this.chipVariant;
+      const savedChipFeatures = this.chipFeatures;
       const savedFlashSize = this.flashSize;
 
       // Reinitialize
@@ -4194,6 +4264,7 @@ export class ESPLoader extends EventTarget {
       this.chipName = savedChipName;
       this.chipRevision = savedChipRevision;
       this.chipVariant = savedChipVariant;
+      this.chipFeatures = savedChipFeatures;
       this.flashSize = savedFlashSize;
 
       this.logger.debug(`Reconnect complete (chip: ${this.chipName})`);
@@ -4207,6 +4278,7 @@ export class ESPLoader extends EventTarget {
       // (MUST be done BEFORE loading stub)
       if (
         this.chipFamily === CHIP_FAMILY_ESP32P4 &&
+        this.chipRevision !== null &&
         this.chipRevision >= 301
       ) {
         await this.powerOnFlash();
@@ -4325,6 +4397,7 @@ export class ESPLoader extends EventTarget {
       this.chipName = "Unknown Chip";
       this.chipRevision = null;
       this.chipVariant = null;
+      this.chipFeatures = null;
       this.IS_STUB = false;
 
       // Start read loop

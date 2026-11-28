@@ -233,7 +233,8 @@ constructor(port: SerialPort, logger: Logger, _parent?: ESPLoader)
 | `chipFamily` | `ChipFamily` | Detected chip family constant |
 | `chipName` | `string \| null` | Human-readable chip name (e.g., "ESP32-S3") |
 | `chipRevision` | `number \| null` | Chip silicon revision |
-| `chipVariant` | `string \| null` | Chip variant identifier (e.g., "rev300" for ESP32-P4) |
+| `chipVariant` | `string \| null` | Chip variant identifier (e.g., "rev300" for ESP32-P4 or "NRV16" for ESP32-S31) |
+| `chipFeatures` | `string[] \| null` | Detected chip features; includes embedded PSRAM details for ESP32-S31 |
 | `flashSize` | `string \| null` | Detected flash size (e.g., "4MB", "8MB", "16MB") |
 | `debug` | `boolean` | Enable debug output (default: `false`) |
 | `IS_STUB` | `boolean` | Whether running stub loader (default: `false`) |
