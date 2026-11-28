@@ -1957,8 +1957,14 @@ export class ESPLoader extends EventTarget {
           }
         }
 
-        // Clear force download boot flag if requested (USB-OTG only)
-        if (clearForceDownloadFlag && usbMode.mode === "usb-otg") {
+        // P4/S31 can retain the force-download flag across a USB-Serial/JTAG
+        // core reset, so clear it for those chips before any firmware reset.
+        // Other supported chips keep the existing USB-OTG-only behavior.
+        const mustClearForceDownloadFlag =
+          usbMode.mode === "usb-otg" ||
+          this.chipFamily === CHIP_FAMILY_ESP32P4 ||
+          this.chipFamily === CHIP_FAMILY_ESP32S31;
+        if (clearForceDownloadFlag && mustClearForceDownloadFlag) {
           const flagCleared = await this._clearForceDownloadBootIfNeeded();
           if (flagCleared) {
             this.logger.debug("Force download boot flag cleared");
@@ -2029,6 +2035,22 @@ export class ESPLoader extends EventTarget {
       // Use intelligent reset strategy based on USB connection type
       this.logger.debug("Resetting to firmware mode...");
 
+      // Match esptool: P4/S31's force-download bit survives USB-Serial/JTAG
+      // core resets, so clear it before selecting the reset transport.
+      if (
+        this.chipFamily === CHIP_FAMILY_ESP32P4 ||
+        this.chipFamily === CHIP_FAMILY_ESP32S31
+      ) {
+        try {
+          const flagCleared = await this._clearForceDownloadBootIfNeeded();
+          if (flagCleared) {
+            this.logger.debug("Force download boot flag cleared");
+          }
+        } catch (err) {
+          this.logger.debug(`Could not clear force download flag: ${err}`);
+        }
+      }
+
       // Detect USB connection type to choose correct reset method
       const isUsbJtagOrOtg = await this.detectUsbConnectionType();
 
@@ -2060,8 +2082,13 @@ export class ESPLoader extends EventTarget {
             usbMode = { mode: "usb-jtag-serial", uartNo: 0 };
           }
 
-          // Clear force download flag for USB-OTG devices
-          if (usbMode.mode === "usb-otg") {
+          // P4/S31 were cleared before transport detection; other chips keep
+          // the existing USB-OTG-only behavior.
+          if (
+            usbMode.mode === "usb-otg" &&
+            this.chipFamily !== CHIP_FAMILY_ESP32P4 &&
+            this.chipFamily !== CHIP_FAMILY_ESP32S31
+          ) {
             try {
               const flagCleared = await this._clearForceDownloadBootIfNeeded();
               if (flagCleared) {
