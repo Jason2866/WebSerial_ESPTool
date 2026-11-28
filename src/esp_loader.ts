@@ -1957,11 +1957,12 @@ export class ESPLoader extends EventTarget {
           }
         }
 
-        // P4/S31 can retain the force-download flag across a USB-Serial/JTAG
-        // core reset, so clear it for those chips before any firmware reset.
+        // S3/P4/S31 can retain the force-download flag across a
+        // USB-Serial/JTAG core reset, so clear it before firmware reset.
         // Other supported chips keep the existing USB-OTG-only behavior.
         const mustClearForceDownloadFlag =
           usbMode.mode === "usb-otg" ||
+          this.chipFamily === CHIP_FAMILY_ESP32S3 ||
           this.chipFamily === CHIP_FAMILY_ESP32P4 ||
           this.chipFamily === CHIP_FAMILY_ESP32S31;
         if (clearForceDownloadFlag && mustClearForceDownloadFlag) {
@@ -2035,9 +2036,10 @@ export class ESPLoader extends EventTarget {
       // Use intelligent reset strategy based on USB connection type
       this.logger.debug("Resetting to firmware mode...");
 
-      // Match esptool: P4/S31's force-download bit survives USB-Serial/JTAG
-      // core resets, so clear it before selecting the reset transport.
+      // Match esptool: S3/P4/S31 force-download bits can survive
+      // USB-Serial/JTAG resets, so clear them before selecting the transport.
       if (
+        this.chipFamily === CHIP_FAMILY_ESP32S3 ||
         this.chipFamily === CHIP_FAMILY_ESP32P4 ||
         this.chipFamily === CHIP_FAMILY_ESP32S31
       ) {
@@ -2082,10 +2084,11 @@ export class ESPLoader extends EventTarget {
             usbMode = { mode: "usb-jtag-serial", uartNo: 0 };
           }
 
-          // P4/S31 were cleared before transport detection; other chips keep
-          // the existing USB-OTG-only behavior.
+          // S3/P4/S31 were cleared before transport detection; other chips
+          // keep the existing USB-OTG-only behavior.
           if (
             usbMode.mode === "usb-otg" &&
+            this.chipFamily !== CHIP_FAMILY_ESP32S3 &&
             this.chipFamily !== CHIP_FAMILY_ESP32P4 &&
             this.chipFamily !== CHIP_FAMILY_ESP32S31
           ) {
