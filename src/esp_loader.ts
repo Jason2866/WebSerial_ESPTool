@@ -593,11 +593,11 @@ export class ESPLoader extends EventTarget {
     // Detect chip type
     await this.detectChip();
 
-    // Power on flash for ESP32-P4 Rev 3.1 (301) & Rev 3.2 (302)
+    // Power on flash for ESP32-P4 Rev 3.1 (301) and later revisions
     // (MUST be done BEFORE loading stub)
     if (
       this.chipFamily === CHIP_FAMILY_ESP32P4 &&
-      (this.chipRevision === 301 || this.chipRevision === 302)
+      this.chipRevision >= 301
     ) {
       await this.powerOnFlash();
     }
@@ -852,8 +852,8 @@ export class ESPLoader extends EventTarget {
   }
 
   /**
-   * Power on the flash chip for ESP32-P4 Rev 3.1 (301) & Rev 3.2 (302).
-   * The flash chip is powered off by default on P4 Rev 3.1 (301) & Rev 3.2 (302)
+   * Power on the flash chip for ESP32-P4 Rev 3.1 (301) and later revisions.
+   * The flash chip is powered off by default on ECO6 and later revisions
    * when the default flash voltage changed from 1.8V to 3.3V.
    * This is to prevent damage to 1.8V flash chips.
    */
@@ -863,9 +863,8 @@ export class ESPLoader extends EventTarget {
     }
 
     const revision = this.chipRevision;
-    // Only Rev 3.1 (301) and Rev 3.2 (302) need the flash power handling below.
-    // All other revisions return immediately.
-    if (!revision || (revision !== 301 && revision !== 302)) {
+    // ECO6 (revision 301) and later need the flash power handling below.
+    if (revision < 301) {
       return;
     }
 
@@ -4204,11 +4203,11 @@ export class ESPLoader extends EventTarget {
         throw new Error("Port not ready after reconnect");
       }
 
-      // Power on flash for ESP32-P4 Rev 3.1 (301) & Rev 3.2 (302)
+      // Power on flash for ESP32-P4 Rev 3.1 (301) and later revisions
       // (MUST be done BEFORE loading stub)
       if (
         this.chipFamily === CHIP_FAMILY_ESP32P4 &&
-        (this.chipRevision === 301 || this.chipRevision === 302)
+        this.chipRevision >= 301
       ) {
         await this.powerOnFlash();
       }
