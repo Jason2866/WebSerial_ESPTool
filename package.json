@@ -33,7 +33,7 @@
     "eslint-config-prettier": "^10.1.9",
     "eslint-plugin-prettier": "^5.5.7",
     "prettier": "^3.10.1",
-    "rollup": "^4.68.9",
+    "rollup": "^4.70.0",
     "serve": "^14.2.8",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.74.0"
