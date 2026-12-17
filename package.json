@@ -18,7 +18,8 @@
     "format": "npm exec -- prettier --write src",
     "develop": "script/develop",
     "lint": "eslint src/",
-    "lintAndFix": "eslint src/ --fix"
+    "lintAndFix": "eslint src/ --fix",
+    "test": "node --test test/"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.5",

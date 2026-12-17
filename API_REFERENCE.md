@@ -173,7 +173,7 @@ connect(logger: Logger): Promise<ESPLoader>
 |-----------|------|-------------|
 | `logger` | `Logger` | Logger interface for output messages |
 
-**Returns:** `Promise<ESPLoader>` — A new, unopened ESPLoader instance.
+**Returns:** `Promise<ESPLoader>` — A new ESPLoader instance on the opened port (115200 baud, 1 MiB receive buffer). Call `initialize()` next.
 
 **Throws:**
 - `Error` if Web Serial API is not supported and no WebUSB polyfill is available.
@@ -196,7 +196,7 @@ connectWithPort(port: SerialPort, logger: Logger): Promise<ESPLoader>
 | `port` | `SerialPort` | An existing Web Serial port object |
 | `logger` | `Logger` | Logger interface for output messages |
 
-**Returns:** `Promise<ESPLoader>` — A new ESPLoader instance bound to the given port.
+**Returns:** `Promise<ESPLoader>` — A new ESPLoader instance bound to the given port. The port is opened (115200 baud, 1 MiB receive buffer) if it is not open yet.
 
 ```javascript
 const port = await navigator.serial.requestPort();
@@ -257,13 +257,24 @@ async initialize(): Promise<void>
 ```
 
 **Description:**
-- Performs hard reset into bootloader mode
 - Starts the read loop for serial communication
-- Synchronizes with the ROM bootloader
+- Resets the chip into bootloader (download) mode and synchronizes with the ROM bootloader, trying several reset sequences (see below)
 - Detects chip type via security info or magic value
 - Reads eFuse data including MAC address
 
-**Throws:** Error if synchronization fails
+**Reset sequences:** The sequences of upstream esptool are tried first, then extra ones that are needed for Web Serial and WebUSB (esptool itself does not run there). The order depends on the port:
+
+| Port | Sequences |
+|------|-----------|
+| Espressif USB-Serial/JTAG (VID `0x303a`, PID `0x1001`) | USB-JTAG/Serial reset first, then the classic sequences |
+| USB-UART bridge (Web Serial) | UnixTight, UnixTight with extra delay, Classic, Classic with extra delay, then the USB-JTAG/Serial and inverted-signal fallbacks |
+| WebUSB (Android) | Adapter-specific sequences (CH34x, CP2102, ESP32-S2 CDC, …), then UnixTight and Classic with extra delay |
+
+- The extra delay is 550 ms instead of 50 ms, for boards with a large capacitor on EN.
+- At least 7 attempts are made (like esptool), cycling through the sequences when there are fewer.
+- Adapters with hardware flow control (CP2102C) get the matching sequence.
+
+**Throws:** Error if no reset sequence reaches the bootloader
 
 **Example:**
 ```javascript
@@ -283,10 +294,11 @@ async disconnect(): Promise<void>
 ```
 
 **Description:**
-- Closes the writable stream
-- Cancels the reader
+- Stops the read loop and releases the reader and writer
+- Closes the serial port
 - Sets `connected` to `false`
-- Dispatches `disconnect` event
+- Dispatches the `disconnect` event (on the loader `connect()` returned)
+- Best effort: never throws. Stuck stream locks are force-released and an already closed port is accepted, so the port can be opened again afterwards.
 
 **Example:**
 ```javascript
@@ -339,9 +351,9 @@ async hardReset(bootloader?: boolean): Promise<void>
 | `bootloader` | `boolean` | `false` | If `true`, reset into bootloader mode |
 
 **Description:**
-- Uses DTR/RTS signals to reset the chip
-- Handles both USB-Serial bridge chips and native USB
-- Different reset sequences for ESP32-C3/S3 native USB
+- `bootloader = true`: USB-JTAG/Serial reset on Espressif USB-Serial/JTAG ports, classic DTR/RTS reset otherwise
+- `bootloader = false`: resets to the firmware with the same per-chip choice as upstream esptool (see [`resetToFirmwareMode()`](#resettofirmwaremodeclearforcedownloadflag)), including leaving a download mode that was entered with the BOOT button where the chip allows it
+- In console mode, only the firmware reset is done (`bootloader = true` is ignored)
 
 **Example:**
 ```javascript
@@ -541,7 +553,7 @@ await stub.flashData(
 
 ---
 
-##### `readFlash(addr, size, onPacketReceived?)`
+##### `readFlash(addr, size, onPacketReceived?, options?)`
 
 Read data from flash memory (stub loader only).
 
@@ -549,7 +561,8 @@ Read data from flash memory (stub loader only).
 async readFlash(
   addr: number,
   size: number,
-  onPacketReceived?: (packet: Uint8Array, progress: number, totalSize: number) => void
+  onPacketReceived?: (packet: Uint8Array, progress: number, totalSize: number) => void,
+  options?: { chunkSize?: number; blockSize?: number; maxInFlight?: number }
 ): Promise<Uint8Array>
 ```
 
@@ -557,16 +570,20 @@ async readFlash(
 |-----------|------|-------------|
 | `addr` | `number` | Start address to read from |
 | `size` | `number` | Number of bytes to read |
-| `onPacketReceived` | `function` | Optional progress callback |
+| `onPacketReceived` | `function` | Optional progress callback, called after each chunk |
+| `options.chunkSize` | `number` | Bytes per read command (default: 256 KiB on Web Serial, 16 KiB on WebUSB) |
+| `options.blockSize` | `number` | Bytes per data packet the stub sends (advanced) |
+| `options.maxInFlight` | `number` | Bytes the stub may send before it waits for an acknowledgement (advanced) |
 
 **Returns:** `Uint8Array` containing the flash data
 
-**Throws:** Error if not in stub mode or read fails
+**Throws:** Error if not in stub mode, or if a chunk still fails after its retries and one recovery
 
 **Description:**
-- Reads flash in 64KB chunks
-- Automatic retry with reconnect on timeout
-- Progress callback for UI updates
+- Reads the flash in chunks; the stub sends the MD5 of each chunk and every chunk is verified against it
+- A chunk with a timeout, a broken packet or an MD5 mismatch is read again (up to 5 retries); after that, one recovery with `reconnect()` is tried before the read fails
+- Block size and packets in flight are chosen per transport (Web Serial, WebUSB, USB CDC or USB-UART bridge); on WebUSB with CDC devices they adapt to errors
+- Slower packet timeout for CP210x bridges on Windows
 
 **Example:**
 ```javascript
@@ -749,7 +766,9 @@ async setBaudrate(baud: number): Promise<void>
 
 **Description:**
 - Sends baudrate change command to chip
-- Closes and reopens serial port at new speed
+- Closes and reopens serial port at new speed (WebUSB: changes the line coding, falls back to close/reopen)
+- Reopening is retried up to 3 times; stuck stream locks are force-released first
+- Throws only if the port cannot be reopened at all
 - Warns if baudrate exceeds USB-Serial chip capability
 
 **Example:**
@@ -917,6 +936,68 @@ async setDTRandRTS(dtr: boolean, rts: boolean): Promise<void>
 
 ---
 
+##### `resetToFirmwareMode(clearForceDownloadFlag?)`
+
+Leave download mode and start the firmware. Picks the reset per chip and USB mode, aligned with upstream esptool.
+
+```typescript
+async resetToFirmwareMode(clearForceDownloadFlag?: boolean): Promise<boolean>
+```
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `clearForceDownloadFlag` | `boolean` | `true` | Clear the "force download boot" flag first (ESP32-S3, P4, S31) |
+
+**Returns:** `true` if the device's USB port changed (the device re-enumerated: select the new port), `false` if the port stays usable.
+
+| Connection | Reset |
+|------------|-------|
+| USB-UART bridge | Classic DTR/RTS reset; the port stays |
+| ESP32-S2 / S3 on USB-OTG | Watchdog reset if the chip did not boot into download mode by strap or force flag, RTS reset otherwise |
+| ESP32-P4 on USB-OTG | Watchdog reset |
+| ESP32-S31 on USB-OTG | Watchdog reset, RTS reset in secure download mode |
+| USB-Serial/JTAG (C3, C5, C6, C61, H2, H21, H4, S3, P4, S31) | RTS reset (core reset) |
+
+After an RTS reset on USB-Serial/JTAG:
+- Whether the port dropped off the bus is observed at runtime; the result does not depend on a fixed chip list.
+- If the port stayed, the ROM is probed. A chip that is still in download mode had BOOT held at the last power-on/reset: the core reset keeps that boot mode.
+- ESP32-C3, C5, C61, S3, P4 and S31 then get a watchdog (system) reset, which starts the firmware.
+- ESP32-C6, H2, H21 and H4 cannot leave it in software; the logger tells the user to press EN/RESET or replug the board.
+
+> Used by `hardReset(false)`, `enterConsoleMode()` and `resetToFirmware()`. `resetToFirmware()` additionally closes the old port and dispatches [`usb-otg-port-change`](#usb-otg-port-change) when the port changed.
+
+---
+
+##### `rtcWdtResetChipSpecific()`
+
+Reset the chip with its RTC watchdog (a full system reset; native USB ports re-enumerate). Supported on ESP32-S2, S3, C3, C5, C61, P4 and S31. On other chips a classic reset to the firmware is done instead.
+
+```typescript
+async rtcWdtResetChipSpecific(): Promise<void>
+```
+
+---
+
+##### `getUsbMode()`
+
+Which interface the chip is connected through, from the port's USB IDs and the chip family.
+
+```typescript
+async getUsbMode(): Promise<{ mode: "uart" | "usb-jtag-serial" | "usb-otg"; uartNo: number }>
+```
+
+---
+
+##### `detectUsbConnectionType()`
+
+`true` if the port is the chip's own USB (USB-Serial/JTAG or USB-OTG, Espressif VID `0x303a`), `false` for an external USB-UART bridge.
+
+```typescript
+async detectUsbConnectionType(): Promise<boolean>
+```
+
+---
+
 #### Console Mode
 
 Console mode allows you to interact with the running firmware's serial output (like a serial monitor).
@@ -929,24 +1010,29 @@ Prepare the device for console mode by resetting it into firmware and setting up
 async enterConsoleMode(): Promise<boolean>
 ```
 
-**Returns:** `true` if the port was closed (USB-JTAG/OTG devices — caller must reopen), `false` if the port stays open.
+**Returns:** `true` if the device's USB port changed (the old port is closed; the user must select the new one), `false` if the port stays open and can be read.
 
 **Description:**
-- Detects USB connection type (USB-JTAG/OTG vs external serial chip)
-- Resets the device to run firmware
-- For USB-JTAG devices: may close the port (port address changes)
-- For external serial chips: keeps port open, releases reader/writer locks
+- Detects USB connection type (native USB vs external serial chip)
+- Resets the device to run its firmware, see [`resetToFirmwareMode()`](#resettofirmwaremodeclearforcedownloadflag)
+- Port changed: closes the old port and dispatches [`usb-otg-port-change`](#usb-otg-port-change) on the loader `connect()` returned, also when called on the stub
+- Port stays: stops the read loop and releases the reader and writer, so the application can read the firmware output. If the locks cannot be released, they are force-released.
+- Can be called on the stub returned by `runStub()`
 
 **Example:**
 ```javascript
-const portClosed = await esploader.enterConsoleMode();
-if (portClosed) {
-  // Need to select a new port (USB port address changed)
-  const newPort = await navigator.serial.requestPort();
-  await newPort.open({ baudRate: 115200 });
-  // Set up reader on the new port
+const portChanged = await stub.enterConsoleMode();
+if (portChanged) {
+  // Web Serial opens the port picker only from a user gesture:
+  // show a button and call requestPort() from its click handler
+  selectPortButton.onclick = async () => {
+    const newPort = await navigator.serial.requestPort();
+    await newPort.open({ baudRate: 115200 });
+    // read the firmware output from newPort.readable
+  };
+} else {
+  // read the firmware output from stub.port.readable
 }
-// Now read serial output from firmware
 ```
 
 ---
@@ -1012,10 +1098,11 @@ async disconnect(): Promise<void>
 
 **Description:**
 - Waits for pending writes to complete
-- Releases reader and writer locks
+- Releases reader and writer locks (force-released if they are stuck)
 - Closes the serial port
 - Sets `connected` to `false`
 - Dispatches `disconnect` event
+- Best effort: never throws
 
 ---
 
@@ -1050,7 +1137,7 @@ async reconnectToBootloader(): Promise<void>
 
 ##### `releaseReaderWriter()`
 
-Release reader and writer locks without closing the port. Used internally when switching to console mode.
+Release reader and writer locks without closing the port. Used internally when switching to console mode. Locks that cannot be released in time are force-released; it does not throw.
 
 ```typescript
 async releaseReaderWriter(): Promise<void>
@@ -1084,11 +1171,11 @@ async flushSerialBuffers(): Promise<void>
 
 ### Events
 
-The `ESPLoader` class extends `EventTarget` and dispatches the following events:
+The `ESPLoader` class extends `EventTarget` and dispatches the following events. They are dispatched on the loader that `connect()` / `connectWithPort()` returned, also when the work runs on the stub from `runStub()`: add listeners there.
 
 #### `disconnect`
 
-Fired when the serial connection is lost.
+Fired when the serial connection is lost (read loop ended), and by `disconnect()`. Not fired when the library closes and reopens the port itself (baudrate change, recovery).
 
 ```javascript
 esploader.addEventListener('disconnect', () => {
@@ -1127,24 +1214,36 @@ esploader.addEventListener('esp32s2-usb-reconnect', async (event) => {
 
 #### `usb-otg-port-change`
 
-Fired when a USB-OTG/JTAG device (ESP32-S2, ESP32-P4) changes its USB port, typically when exiting console mode back to bootloader.
+Fired when a device on its own USB port changes that port, so the user has to select the new one. Typical cases:
+- `enterConsoleMode()` / `resetToFirmware()`: the firmware starts on a new USB port (ESP32-S2, S3, P4, S31 on USB-OTG after a watchdog reset, or any native USB port that dropped off the bus during the reset)
+- `exitConsoleMode()`: back to the bootloader port (USB-OTG)
+- A failed reset left the native USB port unusable
 
 ```typescript
 interface UsbOtgPortChangeEventDetail {
   chipName: string;   // e.g., "ESP32-S2"
   message: string;    // Human-readable message
-  reason: string;     // e.g., "exit-console-to-bootloader"
+  reason:
+    | "wdt-reset-to-firmware"       // firmware started, port changed (any reset)
+    | "exit-console-to-bootloader"  // back to the bootloader, port changed
+    | "reset-to-firmware-failed";   // reset failed, select the port again
 }
 ```
 
+> `requestPort()` needs a user gesture. Show a dialog with a button and call it from the click handler, not from the event listener directly.
+
 **Example:**
 ```javascript
-esploader.addEventListener('usb-otg-port-change', async (event) => {
-  console.log(event.detail.message);
-  // User needs to select the new bootloader port
+esploader.addEventListener('usb-otg-port-change', (event) => {
+  dialogText.textContent = event.detail.message;
+  dialog.showModal();
+});
+
+selectPortButton.addEventListener('click', async () => {
+  dialog.close();
   const newPort = await navigator.serial.requestPort();
   await newPort.open({ baudRate: 115200 });
-  await esploader.syncAndWdtReset(newPort);
+  // firmware port: read its output; bootloader port: esploader.syncAndWdtReset(newPort)
 });
 ```
 
@@ -1362,6 +1461,8 @@ All chip family constants are exported and can be used for chip identification.
 
 ### Flash Size Constants
 
+> Of these, only `ESP_RAM_BLOCK` and `USB_RAM_BLOCK` are exported from the package; the others are internal values, listed for reference.
+
 | Constant | Value | Description |
 |----------|-------|-------------|
 | `FLASH_SECTOR_SIZE` | 4096 bytes | Minimum erase unit |
@@ -1372,9 +1473,11 @@ All chip family constants are exported and can be used for chip identification.
 
 ### USB Constants
 
+> Internal values, listed for reference; they are not exported from the package.
+
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `USB_JTAG_SERIAL_PID` | `0x1001` | ESP32-C3/S3 native USB PID |
+| `USB_JTAG_SERIAL_PID` | `0x1001` | USB-Serial/JTAG PID (ESP32-C3, C5, C6, C61, H2, H21, H4, S3, P4, S31) |
 | `ESP_ROM_BAUD` | `115200` | Default ROM baud rate |
 
 ---
@@ -1389,6 +1492,19 @@ All chip family constants are exported and can be used for chip identification.
 | "Invalid (unsupported) command" | Command not supported by ROM/stub | Ensure correct chip family |
 | "Timed out waiting for packet" | Communication timeout | Check baudrate, reduce speed |
 | "Reading flash is only supported in stub mode" | Calling `readFlash()` without stub | Call `runStub()` first |
+
+### Built-in Recovery
+
+The library recovers where it can instead of failing the job:
+
+| Situation | Behavior |
+|-----------|----------|
+| Serial read error (buffer overrun, framing, break, parity) | The read loop gets a new reader and continues |
+| Read loop does not stop (stuck stream) | It is detached and the stream locks are force-released |
+| Port cannot be closed or reopened (baudrate change, reconnect) | Locks are force-released; reopening is retried up to 3 times |
+| `disconnect()`, `releaseReaderWriter()`, `enterConsoleMode()` | Do not fail on stuck locks or an already closed port |
+| `readFlash()` chunk fails or has a wrong MD5 | Chunk is read again, then one `reconnect()` recovery |
+| Chip stays in download mode after a firmware reset | Watchdog reset where the chip allows it, otherwise a message to press EN/RESET |
 
 ### Error Recovery Pattern
 
@@ -1524,9 +1640,12 @@ Use console mode as a serial monitor to read firmware output.
 
 ```javascript
 // Enter console mode (resets device to firmware)
-const portClosed = await esploader.enterConsoleMode();
+const portChanged = await esploader.enterConsoleMode();
 
-if (!portClosed) {
+if (portChanged) {
+  // The firmware runs on a new USB port: let the user select it from a
+  // button click (see the usb-otg-port-change event)
+} else {
   // Port stayed open — read serial data
   const reader = esploader.port.readable.getReader();
   
@@ -1565,7 +1684,7 @@ esploader.addEventListener('esp32s2-usb-reconnect', (event) => {
   showPortSelectionDialog();
 });
 
-// Handle USB-OTG port changes (ESP32-S2/P4)
+// Handle USB port changes (native USB-OTG, re-enumeration after a reset)
 esploader.addEventListener('usb-otg-port-change', (event) => {
   console.log(event.detail.message);
   console.log(`Reason: ${event.detail.reason}`);

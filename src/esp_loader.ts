@@ -46,6 +46,13 @@ import {
   ESP_READ_FLASH,
   CHIP_ERASE_TIMEOUT,
   FLASH_READ_TIMEOUT,
+  SERIAL_BUFFER_SIZE,
+  ESP32S2_GPIO_STRAP_REG,
+  ESP32C3_RTC_CNTL_WDTCONFIG1_REG,
+  ESP32C5_C6_RTC_CNTL_WDTCONFIG1_REG,
+  ESP32S2_GPIO_STRAP_SPI_BOOT_MASK,
+  ESP32S3_GPIO_STRAP_REG,
+  ESP32S3_GPIO_STRAP_SPI_BOOT_MASK,
   timeoutPerMb,
   ESP_ROM_BAUD,
   USB_JTAG_SERIAL_PID,
@@ -186,6 +193,50 @@ import { getStubCode } from "./stubs";
 import { hexFormatter, padTo, sleep, slipEncode, toHex } from "./util";
 import { deflate } from "pako";
 import { pack, unpack } from "./struct";
+import { md5 } from "./md5";
+
+// esptool's DEFAULT_RESET_DELAY (time from releasing EN to releasing IO0) and
+// the longer delay it retries with for boards with a slow EN RC circuit.
+const DEFAULT_RESET_DELAY_MS = 50;
+const EXTRA_RESET_DELAY_MS = DEFAULT_RESET_DELAY_MS + 500;
+// esptool's DEFAULT_CONNECT_ATTEMPTS: reset strategies are cycled this often.
+const DEFAULT_CONNECT_ATTEMPTS = 7;
+// esptool's HARDWARE_FLOW_CONTROL_VID_PIDS
+const HARDWARE_FLOW_CONTROL_VID_PIDS: ReadonlyArray<[number, number]> = [
+  [0x10c4, 0xea64], // SiLabs CP2102C
+];
+
+// How long to wait after a reset for a native USB port to drop off the bus.
+// The host notices a USB disconnect within a few hundred ms at most.
+const USB_REENUMERATION_GRACE_MS = 1000;
+
+// The CP210x Windows driver uses a 16 ms latency timer; allow extra time for
+// serializing a flash-read packet as well as that driver delay.
+const CP210X_WINDOWS_FLASH_READ_TIMEOUT = 1000;
+
+function isWindowsRuntime(): boolean {
+  const runtimeProcess = (
+    globalThis as typeof globalThis & {
+      process?: {
+        platform?: string;
+        versions?: { node?: string; electron?: string };
+      };
+    }
+  ).process;
+
+  if (runtimeProcess?.versions?.node || runtimeProcess?.versions?.electron) {
+    return runtimeProcess.platform === "win32";
+  }
+
+  const runtimeNavigator = globalThis.navigator as
+    | (Navigator & {
+        userAgentData?: { platform?: string };
+      })
+    | undefined;
+  const platform =
+    runtimeNavigator?.userAgentData?.platform ?? runtimeNavigator?.platform;
+  return platform?.toLowerCase().startsWith("win") ?? false;
+}
 
 // Interface for WebUSB Serial Port (extends SerialPort with WebUSB-specific methods)
 interface WebUSBSerialPort extends SerialPort {
@@ -227,6 +278,11 @@ export class ESPLoader extends EventTarget {
   private __isReconfiguring: boolean = false;
   private __abandonCurrentOperation: boolean = false;
   private _suppressDisconnect: boolean = false;
+  private _readLoopFinished?: Promise<void>;
+  private _stopReading = false;
+  // Incremented for every new read loop. A loop that did not stop in time is
+  // detached by bumping it, so it can no longer touch state or the input buffer.
+  private _readLoopGeneration = 0;
   private __consoleMode: boolean = false;
   public _isUsbJtagOrOtg: boolean | undefined = undefined;
 
@@ -1073,76 +1129,352 @@ export class ESPLoader extends EventTarget {
    * @name readLoop
    * Reads data from the input stream and places it in the inputBuffer
    */
-  async readLoop() {
+  readLoop(): Promise<void> {
+    if (this._readLoopFinished) {
+      return this._readLoopFinished;
+    }
+
+    this._stopReading = false;
+    const generation = ++this._readLoopGeneration;
+    const finished = this.runReadLoop(generation);
+    this._readLoopFinished = finished;
+    void finished.then(
+      () => {
+        if (this._readLoopFinished === finished)
+          this._readLoopFinished = undefined;
+      },
+      (err) => {
+        if (this._readLoopFinished === finished)
+          this._readLoopFinished = undefined;
+        this.logger.error(`Read loop error: ${err}`);
+      },
+    );
+    return finished;
+  }
+
+  private async runReadLoop(generation: number): Promise<void> {
     if (this.debug) {
       this.logger.debug("Starting read loop");
     }
-
-    this._reader = this.port.readable!.getReader();
+    const isCurrent = () => generation === this._readLoopGeneration;
 
     try {
-      let keepReading = true;
-      while (keepReading) {
-        const { value, done } = await this._reader.read();
-        if (done) {
-          this._reader.releaseLock();
-          keepReading = false;
+      let failedStream: ReadableStream<Uint8Array> | undefined;
+      while (!this._stopReading && isCurrent() && this.port.readable) {
+        const stream = this.port.readable;
+        if (stream === failedStream) {
+          this.logger.error("Serial readable stream did not recover");
           break;
         }
-        if (!value || value.length === 0) {
-          continue;
-        }
-
-        // Always read from browser's serial buffer immediately
-        // to prevent browser buffer overflow. Don't apply back-pressure here.
-        const chunk = Array.from(value as Uint8Array);
-        Array.prototype.push.apply(this._inputBuffer, chunk);
-
-        // Track total bytes read from serial port
-        this._totalBytesRead += value.length;
-      }
-    } catch {
-      //      this.logger.error("Read loop got disconnected");
-    } finally {
-      // Always reset reconfiguring flag when read loop ends
-      // This prevents "Cannot write during port reconfiguration" errors
-      // when the read loop dies unexpectedly
-      this._isReconfiguring = false;
-
-      // Release reader if still locked
-      if (this._reader) {
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
         try {
-          this._reader.releaseLock();
-          this.logger.debug("Reader released in readLoop cleanup");
+          reader = stream.getReader();
+          this._reader = reader;
+          const { value, done } = await reader.read();
+          if (done || !isCurrent()) break;
+          if (value && value.length > 0) {
+            Array.prototype.push.apply(this._inputBuffer, Array.from(value));
+            this._totalBytesRead += value.length;
+          }
         } catch (err) {
-          this.logger.debug(`Reader release error in readLoop: ${err}`);
+          if (this._stopReading || !isCurrent()) break;
+          if (
+            err instanceof Error &&
+            [
+              "BufferOverrunError",
+              "FramingError",
+              "BreakError",
+              "ParityError",
+            ].includes(err.name)
+          ) {
+            this.logger.debug(`Recoverable serial read error: ${err}`);
+            failedStream = stream;
+            continue;
+          }
+          this.logger.error(`Serial read error: ${err}`);
+          break;
+        } finally {
+          if (reader) {
+            try {
+              reader.releaseLock();
+            } catch (err) {
+              this.logger.debug(`Reader release error: ${err}`);
+            }
+            if (this._reader === reader) this._reader = undefined;
+          }
         }
-        this._reader = undefined;
+      }
+    } finally {
+      if (isCurrent()) {
+        this.finishReadLoop();
+      } else {
+        // Detached by stopReadLoop(): a newer session owns the state now
+        this.logger.debug("Detached read loop finished");
       }
     }
+  }
 
-    // Disconnected!
+  /** State updates and events when the current read loop ends. */
+  private finishReadLoop(): void {
     this.connected = false;
-
-    // Check if this is ESP32-S2 Native USB that needs port reselection
-    // Only trigger reconnect if initialization did NOT succeed (wrong port)
-    if (this._isESP32S2NativeUSB && !this._initializationSucceeded) {
-      this.logger.log(
-        "ESP32-S2 Native USB detected - requesting port reselection",
-      );
-      this.dispatchEvent(
-        new CustomEvent("esp32s2-usb-reconnect", {
-          detail: { message: "ESP32-S2 Native USB requires port reselection" },
-        }),
-      );
-    }
-
-    // Only dispatch disconnect event if not suppressed
     if (!this._suppressDisconnect) {
+      if (this._isESP32S2NativeUSB && !this._initializationSucceeded) {
+        this.logger.log(
+          "ESP32-S2 Native USB detected - requesting port reselection",
+        );
+        this.dispatchEvent(
+          new CustomEvent("esp32s2-usb-reconnect", {
+            detail: {
+              message: "ESP32-S2 Native USB requires port reselection",
+            },
+          }),
+        );
+      }
       this.dispatchEvent(new Event("disconnect"));
     }
     this._suppressDisconnect = false;
     this.logger.debug("Finished read loop");
+  }
+
+  private async stopReadLoop(suppressDisconnect: boolean): Promise<boolean> {
+    const finished = this._readLoopFinished;
+    let cancelPromise: Promise<unknown> = Promise.resolve();
+    if (this._reader) {
+      try {
+        cancelPromise = this._reader.cancel().catch((err) => {
+          this.logger.debug(`Reader cancel error: ${err}`);
+        });
+      } catch (err) {
+        this.logger.debug(`Reader cancel error: ${err}`);
+      }
+    }
+
+    if (!finished) {
+      const cancelDone = await Promise.race([
+        cancelPromise.then(
+          () => true,
+          () => true,
+        ),
+        sleep(1000).then(() => false),
+      ]);
+      if (!cancelDone) this.forceReleaseReader();
+      return cancelDone;
+    }
+
+    this._stopReading = true;
+    this._suppressDisconnect = suppressDisconnect;
+
+    const stopped = await Promise.race([
+      Promise.all([finished.catch(() => {}), cancelPromise]).then(
+        () => true,
+        () => true,
+      ),
+      sleep(1000).then(() => false),
+    ]);
+    if (!stopped) {
+      // Recover instead of failing the operation: detach the stuck loop (it
+      // can no longer modify state), free the stream lock it holds so the
+      // port can be closed, and allow a fresh read loop to start.
+      this.logger.debug("Read loop did not stop in time - detaching it");
+      this._readLoopGeneration++;
+      if (this._readLoopFinished === finished) {
+        this._readLoopFinished = undefined;
+      }
+      this._suppressDisconnect = false;
+      this.forceReleaseReader();
+    }
+    return stopped;
+  }
+
+  /**
+   * Start watching the port for a USB disconnect (the device dropping off the
+   * bus). Call it before a reset, then await the returned function after the
+   * reset: it waits up to `graceMs` more and resolves true if the port dropped.
+   * Works for Web Serial ports and the WebUSB wrapper, which both dispatch
+   * "disconnect" on the port object.
+   */
+  private watchPortDisconnect(): (graceMs: number) => Promise<boolean> {
+    const target = this.port as unknown as Partial<EventTarget>;
+    if (
+      typeof target.addEventListener !== "function" ||
+      typeof target.removeEventListener !== "function"
+    ) {
+      return async () => false;
+    }
+    let dropped = false;
+    let notify: (() => void) | undefined;
+    const onDisconnect = () => {
+      dropped = true;
+      notify?.();
+    };
+    target.addEventListener("disconnect", onDisconnect);
+    return async (graceMs: number) => {
+      if (!dropped) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, graceMs);
+          notify = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+      target.removeEventListener!("disconnect", onDisconnect);
+      return dropped;
+    };
+  }
+
+  /**
+   * Release the reader lock even while a read() is pending. The pending read
+   * rejects, which unlocks the readable stream so the port can be closed.
+   */
+  private forceReleaseReader(): void {
+    if (!this._reader) return;
+    try {
+      this._reader.releaseLock();
+    } catch (err) {
+      this.logger.debug(`Forced reader release error: ${err}`);
+    }
+    this._reader = undefined;
+  }
+
+  private forceReleaseWriter(): void {
+    if (!this._writer) return;
+    try {
+      this._writer.releaseLock();
+    } catch (err) {
+      this.logger.debug(`Forced writer release error: ${err}`);
+    }
+    this._writer = undefined;
+  }
+
+  private isInvalidStateError(err: unknown): boolean {
+    return err instanceof Error && err.name === "InvalidStateError";
+  }
+
+  /**
+   * Open the port, retrying after a full close if it fails (e.g. a previous
+   * close did not complete or the OS driver was still busy).
+   * Throws only when the port cannot be opened at all.
+   */
+  private async openPortWithRecovery(baud: number): Promise<void> {
+    const MAX_ATTEMPTS = 3;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        await this.port.open({
+          baudRate: baud,
+          bufferSize: SERIAL_BUFFER_SIZE,
+        });
+        if (!this.port.readable || !this.port.writable) {
+          throw new Error(
+            `Port streams not available after open (readable: ${!!this.port.readable}, writable: ${!!this.port.writable})`,
+          );
+        }
+        this.connected = true;
+        if (attempt > 1) {
+          this.logger.log(
+            `Serial port reopened at ${baud} baud (attempt ${attempt})`,
+          );
+        }
+        return;
+      } catch (err) {
+        lastErr = err;
+        this.logger.debug(
+          `Opening port at ${baud} baud failed (attempt ${attempt}/${MAX_ATTEMPTS}): ${err}`,
+        );
+        if (attempt === MAX_ATTEMPTS) break;
+        try {
+          await this.closeSerialPort();
+        } catch (closeErr) {
+          this.logger.debug(`Close before reopen failed: ${closeErr}`);
+        }
+        await sleep(200 * attempt);
+      }
+    }
+    throw new Error(
+      `Failed to open port at ${baud} baud after ${MAX_ATTEMPTS} attempts: ${lastErr}`,
+    );
+  }
+
+  private async teardownStream(
+    label: string,
+    operation: () => Promise<void> | undefined,
+  ): Promise<void> {
+    const result = await Promise.race([
+      Promise.resolve()
+        .then(operation)
+        .then(() => "completed")
+        .catch((err) => {
+          this.logger.debug(`${label} failed: ${err}`);
+          return "failed";
+        }),
+      sleep(2000).then(() => "pending"),
+    ]);
+    this.logger.debug(`${label}: ${result}`);
+  }
+
+  private async closeSerialPort(
+    suppressDisconnect = true,
+    drainWritable = false,
+  ): Promise<void> {
+    await this.stopReadLoop(suppressDisconnect);
+
+    if (!this.isWebUSB()) {
+      const deadline = Date.now() + 400;
+      while (
+        (this.port.readable?.locked || this.port.writable?.locked) &&
+        Date.now() < deadline
+      ) {
+        await sleep(20);
+      }
+      await this.teardownStream("Readable stream cancel", () =>
+        this.port.readable?.cancel(),
+      );
+      if (drainWritable) {
+        await this.teardownStream("Writable stream close", () =>
+          this.port.writable?.close(),
+        );
+      } else {
+        await this.teardownStream("Writable stream abort", () =>
+          this.port.writable?.abort(),
+        );
+      }
+    }
+
+    const startTime = Date.now();
+    this.logger.debug("Closing serial port");
+    const progress = setInterval(() => {
+      this.logger.debug(
+        `Serial port close still pending after ${Math.round((Date.now() - startTime) / 1000)} seconds`,
+      );
+    }, 15000);
+    try {
+      await this.port.close();
+    } catch (err) {
+      if (this.isInvalidStateError(err)) {
+        this.logger.debug("Serial port was already closed");
+      } else {
+        // Usually a stream lock that is still held: force-release and retry
+        this.logger.debug(`Serial port close failed, retrying: ${err}`);
+        this.forceReleaseReader();
+        this.forceReleaseWriter();
+        await sleep(100);
+        try {
+          await this.port.close();
+        } catch (retryErr) {
+          if (!this.isInvalidStateError(retryErr)) {
+            throw new Error(`Failed to close serial port: ${retryErr}`);
+          }
+        }
+      }
+    } finally {
+      clearInterval(progress);
+    }
+
+    if (!(await this.stopReadLoop(suppressDisconnect))) {
+      this.logger.debug("Read loop detached after the port closed");
+    }
+    this.logger.debug(`Serial port closed in ${Date.now() - startTime} ms`);
   }
 
   state_DTR = false;
@@ -1223,41 +1555,78 @@ export class ESPLoader extends EventTarget {
   }
 
   /**
-   * @name hardResetClassic
-   * Classic reset for Web Serial (Desktop) DTR = IO0, RTS = EN
+   * True for USB-UART bridges with always-on hardware flow control
+   * (esptool's HARDWARE_FLOW_CONTROL_VID_PIDS, currently the SiLabs CP2102C).
+   * They tie CTS to the chip's RTS, so trailing DTR writes after the chip has
+   * booted would loop back and glitch EN low.
    */
-  async hardResetClassic() {
+  private usesHardwareFlowControl(): boolean {
+    const { usbVendorId, usbProductId } = this.port.getInfo();
+    return HARDWARE_FLOW_CONTROL_VID_PIDS.some(
+      ([vid, pid]) => vid === usbVendorId && pid === usbProductId,
+    );
+  }
+
+  /**
+   * @name hardResetClassic
+   * Classic bootloader reset (DTR = IO0, RTS = EN), as esptool's
+   * classic_bootloader_reset(): IO0 is released `resetDelayMs` after EN.
+   */
+  async hardResetClassic(resetDelayMs = DEFAULT_RESET_DELAY_MS) {
+    const flowControl = this.usesHardwareFlowControl();
     await this.runSignalSequence([
-      { dtr: false, rts: true, delayMs: 100 },
-      { dtr: true, rts: false, delayMs: 50 },
-      { dtr: false, delayMs: 200 },
+      { dtr: false, rts: true, delayMs: 100 }, // IO0=HIGH, EN=LOW (in reset)
+      { dtr: true, rts: false, delayMs: resetDelayMs }, // IO0=LOW, EN=HIGH
+      // IO0=HIGH, done (skipped with hardware flow control, like esptool)
+      flowControl ? { delayMs: 200 } : { dtr: false, delayMs: 200 },
     ]);
   }
 
   /**
-   * Reset to firmware mode (not bootloader) for Web Serial
-   * Keeps IO0=HIGH during reset so chip boots into firmware
+   * Reset to firmware mode (not bootloader), as esptool's hard_reset():
+   * EN is held low for 100 ms, or 200 ms for chips talking over their
+   * internal USB peripheral (`usbTiming`) and on WebUSB. IO0 stays HIGH so
+   * the chip boots into firmware.
    */
-  async hardResetToFirmware() {
+  async hardResetToFirmware(usbTiming = false) {
+    if (this.usesHardwareFlowControl()) {
+      // esptool's flow-control hard reset. Web Serial cannot clear HUPCL,
+      // so DTR is deasserted at the end (esptool's Windows path).
+      await this.runSignalSequence([
+        { dtr: false },
+        { rts: true, delayMs: 100 }, // EN=LOW
+        { dtr: true, delayMs: 100 },
+        { rts: false }, // EN=HIGH
+        { dtr: false, delayMs: 200 },
+      ]);
+      return;
+    }
+    const holdMs = usbTiming || this.isWebUSB() ? 200 : 100;
     await this.runSignalSequence([
-      { dtr: false, rts: true, delayMs: 100 },
-      { rts: false, delayMs: 50 },
-      { delayMs: 200 },
+      { dtr: false, rts: true, delayMs: holdMs }, // IO0=HIGH, EN=LOW
+      { rts: false, delayMs: 250 }, // EN=HIGH, let the chip boot / re-enumerate
     ]);
   }
 
   /**
    * @name hardResetUnixTight
-   * Unix Tight reset for Web Serial (Desktop) - sets DTR and RTS simultaneously
+   * UnixTight bootloader reset, as esptool's unix_tight_bootloader_reset():
+   * DTR and RTS are always set together. Web Serial and WebUSB send both in
+   * one SET_CONTROL_LINE_STATE request, so this works on every OS here.
    */
-  async hardResetUnixTight() {
+  async hardResetUnixTight(resetDelayMs = DEFAULT_RESET_DELAY_MS) {
+    const flowControl = this.usesHardwareFlowControl();
     await this.runSignalSequence([
+      { dtr: false, rts: false },
       { dtr: true, rts: true },
-      { dtr: false, rts: false },
-      { dtr: false, rts: true, delayMs: 100 },
-      { dtr: true, rts: false, delayMs: 50 },
-      { dtr: false, rts: false },
-      { dtr: false, delayMs: 200 },
+      { dtr: false, rts: true, delayMs: 100 }, // IO0=HIGH, EN=LOW (in reset)
+      { dtr: true, rts: false, delayMs: resetDelayMs }, // IO0=LOW, EN=HIGH
+      ...(flowControl
+        ? [{ delayMs: 200 }]
+        : [
+            { dtr: false, rts: false }, // IO0=HIGH, done
+            { dtr: false, delayMs: 200 },
+          ]),
     ]);
   }
 
@@ -1578,6 +1947,25 @@ export class ESPLoader extends EventTarget {
         }
       }
 
+      // esptool retries with a longer IO0 release delay for boards with a
+      // slow EN RC circuit; add those variants after the WebUSB-specific ones
+      if (isUSBSerialChip) {
+        resetStrategies.push(
+          {
+            name: "UnixTight extra delay (WebUSB)",
+            fn: async () => {
+              return await self.hardResetUnixTight(EXTRA_RESET_DELAY_MS);
+            },
+          },
+          {
+            name: "Classic extra delay (WebUSB)",
+            fn: async () => {
+              return await self.hardResetClassic(EXTRA_RESET_DELAY_MS);
+            },
+          },
+        );
+      }
+
       // Add general fallback strategies only for Native USB chips (not USB-Serial)
       // and only for chips not already handled by specific blocks above
       if (
@@ -1641,13 +2029,33 @@ export class ESPLoader extends EventTarget {
         });
       }
 
-      // Strategy: UnixTight reset
-      resetStrategies.push({
-        name: "UnixTight",
-        fn: async function () {
-          return await self.hardResetUnixTight();
+      // esptool's strategies for USB-UART bridges, in esptool's order
+      resetStrategies.push(
+        {
+          name: "UnixTight",
+          fn: async function () {
+            return await self.hardResetUnixTight();
+          },
         },
-      });
+        {
+          name: "UnixTight (extra delay)",
+          fn: async function () {
+            return await self.hardResetUnixTight(EXTRA_RESET_DELAY_MS);
+          },
+        },
+        {
+          name: "Classic",
+          fn: async function () {
+            return await self.hardResetClassic();
+          },
+        },
+        {
+          name: "Classic (extra delay)",
+          fn: async function () {
+            return await self.hardResetClassic(EXTRA_RESET_DELAY_MS);
+          },
+        },
+      );
 
       // Strategy: USB-JTAG/Serial fallback
       if (!isUSBJTAGSerial && !isEspressifUSB) {
@@ -1662,8 +2070,11 @@ export class ESPLoader extends EventTarget {
 
     let lastError: Error | null = null;
 
-    // Try each reset strategy with timeout
-    for (const strategy of resetStrategies) {
+    // Like esptool, cycle through the strategies for DEFAULT_CONNECT_ATTEMPTS
+    // attempts, but always try every strategy at least once.
+    const attempts = Math.max(DEFAULT_CONNECT_ATTEMPTS, resetStrategies.length);
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const strategy = resetStrategies[attempt % resetStrategies.length];
       try {
         // Check if port is still open, if not, skip this strategy
         if (!this.connected || !this.port.writable) {
@@ -1752,20 +2163,19 @@ export class ESPLoader extends EventTarget {
 
   /**
    * @name watchdogReset
-   * Watchdog reset for ESP32-S2/S3/P4 with USB-OTG or USB-JTAG/Serial
-   * Uses RTC watchdog timer to reset the chip - works when DTR/RTS signals are not available
+   * Watchdog reset (esptool's --after watchdog-reset).
    * This is an alias for rtcWdtResetChipSpecific() for backwards compatibility
-   * Note: ESP32-C3, ESP32-C5, ESP32-C6 do NOT boot correctly after WDT reset
    */
   async watchdogReset() {
     await this.rtcWdtResetChipSpecific();
   }
 
   /**
-   * RTC watchdog timer reset for ESP32-S2, ESP32-S3, ESP32-P4, and ESP32-S31
-   * Uses specific registers for each chip family
-   * Note: ESP32-C3 does NOT boot correctly after WDT reset
-   * Note: ESP32-C5, ESP32-C6, ESP32-C61, ESP32-H2 do NOT support WDT reset (no usable RTC WDT path)
+   * RTC watchdog timer reset, as upstream esptool's watchdog_reset():
+   * supported on ESP32-S2, S3, P4, S31, C3, C5 and C61.
+   * ESP32-C6 (a USB-Serial/JTAG bug can make the port disappear), H2, H21,
+   * H4 and the older chips have no usable watchdog reset; like esptool, they
+   * fall back to a classic (RTS) hard reset.
    */
   public async rtcWdtResetChipSpecific(): Promise<void> {
     this.logger.debug("Hard resetting with watchdog timer...");
@@ -1797,10 +2207,27 @@ export class ESPLoader extends EventTarget {
       WDTCONFIG0_REG = ESP32S31_RTC_CNTL_WDTCONFIG0_REG;
       WDTCONFIG1_REG = ESP32S31_RTC_CNTL_WDTCONFIG1_REG;
       WDT_WKEY = ESP32S31_RTC_CNTL_WDT_WKEY;
+    } else if (this.chipFamily === CHIP_FAMILY_ESP32C3) {
+      WDTWPROTECT_REG = ESP32C3_RTC_CNTL_WDTWPROTECT_REG;
+      WDTCONFIG0_REG = ESP32C3_RTC_CNTL_WDTCONFIG0_REG;
+      WDTCONFIG1_REG = ESP32C3_RTC_CNTL_WDTCONFIG1_REG;
+      WDT_WKEY = ESP32C3_RTC_CNTL_WDT_WKEY;
+    } else if (
+      this.chipFamily === CHIP_FAMILY_ESP32C5 ||
+      this.chipFamily === CHIP_FAMILY_ESP32C61
+    ) {
+      // C5 and C61 use the ESP32-C6 LP_WDT registers (esptool re-enables
+      // the watchdog reset that it disables for the C6)
+      WDTWPROTECT_REG = ESP32C5_C6_RTC_CNTL_WDTWPROTECT_REG;
+      WDTCONFIG0_REG = ESP32C5_C6_RTC_CNTL_WDTCONFIG0_REG;
+      WDTCONFIG1_REG = ESP32C5_C6_RTC_CNTL_WDTCONFIG1_REG;
+      WDT_WKEY = ESP32C5_C6_RTC_CNTL_WDT_WKEY;
     } else {
-      throw new Error(
-        `rtcWdtResetChipSpecific() is not supported for ${this.chipFamily}`,
+      this.logger.debug(
+        `Watchdog hard reset is not supported on ${this.chipName}, using classic hard reset instead`,
       );
+      await this.hardResetToFirmware();
+      return;
     }
 
     // Unlock watchdog registers
@@ -1923,6 +2350,187 @@ export class ESPLoader extends EventTarget {
   }
 
   /**
+   * Decide how to reset from bootloader into firmware, exactly like upstream
+   * esptool's per-chip hard_reset() (esptool/targets/*.py):
+   * - S3, P4, S31: clear the force-download flag first. The USB-Serial/JTAG
+   *   reset is only a core reset and would leave the chip in download mode.
+   * - S2, S3 in USB-OTG mode: watchdog reset, unless the GPIO0 strap or the
+   *   force-download flag says download mode - then RTS reset (USB timing).
+   * - P4 in USB-OTG mode, S31 in USB-OTG mode (not secure download):
+   *   watchdog reset.
+   * - C5: RTS reset, with USB timing when on USB-Serial/JTAG.
+   * - All other chips and modes, including USB-Serial/JTAG on S3/P4/S31:
+   *   RTS reset.
+   */
+  private async planFirmwareReset(clearForceDownloadFlag = true): Promise<{
+    method: "watchdog" | "rts";
+    usbTiming: boolean;
+    usbMode: "uart" | "usb-jtag-serial" | "usb-otg";
+  }> {
+    const family = this.chipFamily;
+
+    if (
+      clearForceDownloadFlag &&
+      (family === CHIP_FAMILY_ESP32S3 ||
+        family === CHIP_FAMILY_ESP32P4 ||
+        family === CHIP_FAMILY_ESP32S31)
+    ) {
+      // esptool ignores failures here (e.g. invalid response while monitoring)
+      if (await this._clearForceDownloadBootIfNeeded()) {
+        this.logger.debug("Force download boot flag cleared");
+      }
+    }
+
+    let usbMode: "uart" | "usb-jtag-serial" | "usb-otg" = "uart";
+    try {
+      usbMode = (await this.getUsbMode()).mode;
+    } catch (err) {
+      this.logger.debug(`Could not get USB mode, assuming UART: ${err}`);
+    }
+    const usesUsbOtg = usbMode === "usb-otg";
+
+    if (
+      usesUsbOtg &&
+      (family === CHIP_FAMILY_ESP32S2 || family === CHIP_FAMILY_ESP32S3)
+    ) {
+      const isS2 = family === CHIP_FAMILY_ESP32S2;
+      try {
+        const strapReg = await this.readRegister(
+          isS2 ? ESP32S2_GPIO_STRAP_REG : ESP32S3_GPIO_STRAP_REG,
+        );
+        const forceDlReg = await this.readRegister(
+          isS2 ? ESP32S2_RTC_CNTL_OPTION1_REG : ESP32S3_RTC_CNTL_OPTION1_REG,
+        );
+        const spiBootMask = isS2
+          ? ESP32S2_GPIO_STRAP_SPI_BOOT_MASK
+          : ESP32S3_GPIO_STRAP_SPI_BOOT_MASK;
+        const forceDlMask = isS2
+          ? ESP32S2_RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK
+          : ESP32S3_RTC_CNTL_FORCE_DOWNLOAD_BOOT_MASK;
+        if (
+          (strapReg & spiBootMask) === 0 &&
+          (forceDlReg & forceDlMask) === 0
+        ) {
+          return { method: "watchdog", usbTiming: true, usbMode };
+        }
+      } catch (err) {
+        this.logger.debug(`Could not read strap/force-download regs: ${err}`);
+      }
+      return { method: "rts", usbTiming: true, usbMode };
+    }
+
+    if (usesUsbOtg && family === CHIP_FAMILY_ESP32P4) {
+      return { method: "watchdog", usbTiming: true, usbMode };
+    }
+
+    if (usesUsbOtg && family === CHIP_FAMILY_ESP32S31) {
+      let secureDownload = false;
+      try {
+        secureDownload =
+          ((await this.getSecurityInfo()).flags & (1 << 2)) !== 0;
+      } catch (err) {
+        this.logger.debug(`Could not read security info: ${err}`);
+      }
+      if (!secureDownload) {
+        return { method: "watchdog", usbTiming: true, usbMode };
+      }
+    }
+
+    if (family === CHIP_FAMILY_ESP32C5) {
+      return {
+        method: "rts",
+        usbTiming: usbMode === "usb-jtag-serial",
+        usbMode,
+      };
+    }
+
+    return { method: "rts", usbTiming: false, usbMode };
+  }
+
+  /**
+   * Chips whose watchdog reset is a full system reset that can leave a
+   * manually entered download mode (BOOT + EN) over USB-Serial/JTAG.
+   * Excluded, as in upstream esptool: ESP32-C6 (the watchdog reset can
+   * freeze it until a power cycle) and ESP32-H2/H21/H4 (no watchdog reset).
+   */
+  private canLeaveDownloadModeWithWatchdog(): boolean {
+    return [
+      CHIP_FAMILY_ESP32C3,
+      CHIP_FAMILY_ESP32C5,
+      CHIP_FAMILY_ESP32C61,
+      CHIP_FAMILY_ESP32S3,
+      CHIP_FAMILY_ESP32P4,
+      CHIP_FAMILY_ESP32S31,
+    ].includes(this.chipFamily);
+  }
+
+  /** True if the ROM bootloader still answers SYNC (chip in download mode). */
+  private async romAnswersSync(): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        this._clearInputBuffer();
+        if (await this._sync()) return true;
+      } catch (err) {
+        this.logger.debug(`Download mode probe failed: ${err}`);
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * On USB-Serial/JTAG the RTS reset is only a core reset: it does not
+   * re-sample the boot strapping pins, so a chip put into download mode by
+   * hand (BOOT + EN) stays there (esptool docs, "Leaving Download Mode in
+   * USB-Serial/JTAG Mode"). Check whether the ROM still answers and, where
+   * the chip supports it, leave download mode with a watchdog (system) reset.
+   * The read loop must be running. Returns true if a watchdog reset was sent.
+   */
+  private async leaveDownloadModeIfStuck(): Promise<boolean> {
+    if (!this.port.readable || !this.port.writable) return false;
+    if (!(await this.romAnswersSync())) {
+      this.logger.debug(`${this.chipName}: firmware is running`);
+      return false;
+    }
+    // The core reset ended the stub, the ROM is answering now
+    this.IS_STUB = false;
+
+    const manualResetHint = `${this.chipName} is still in download mode (entered with the BOOT button). Press the EN/RESET button or replug the board to start the firmware.`;
+
+    if (!this.canLeaveDownloadModeWithWatchdog()) {
+      this.logger.log(manualResetHint);
+      return false;
+    }
+
+    try {
+      if (((await this.getSecurityInfo()).flags & (1 << 2)) !== 0) {
+        // Watchdog registers cannot be written in Secure Download Mode
+        this.logger.log(manualResetHint);
+        return false;
+      }
+    } catch (err) {
+      this.logger.debug(`Could not read security info: ${err}`);
+    }
+
+    this.logger.log(
+      `${this.chipName} is still in download mode (BOOT strap latched) - leaving it with a watchdog reset`,
+    );
+    await this.rtcWdtResetChipSpecific();
+    return true;
+  }
+
+  private async executeFirmwareReset(plan: {
+    method: "watchdog" | "rts";
+    usbTiming: boolean;
+  }): Promise<void> {
+    if (plan.method === "watchdog") {
+      await this.rtcWdtResetChipSpecific();
+    } else {
+      await this.hardResetToFirmware(plan.usbTiming);
+    }
+  }
+
+  /**
    * Reset device from bootloader mode to firmware mode
    * Automatically selects the correct reset strategy based on USB connection type
    * @param clearForceDownloadFlag - If true, clears the force download boot flag (USB-OTG only)
@@ -1937,137 +2545,70 @@ export class ESPLoader extends EventTarget {
       // Detect USB connection type
       const isUsbJtagOrOtg = await this.detectUsbConnectionType();
 
-      if (isUsbJtagOrOtg) {
-        // USB-JTAG/OTG devices need special handling
-        this.logger.debug("USB-JTAG/OTG detected - checking WDT reset support");
-
-        // Get detailed USB mode information
-        let usbMode: {
-          mode: "uart" | "usb-jtag-serial" | "usb-otg";
-          uartNo: number;
-        };
-        try {
-          usbMode = await this.getUsbMode();
-          this.logger.debug(
-            `USB mode: ${usbMode.mode} (uartNo=${usbMode.uartNo})`,
-          );
-        } catch (err) {
-          this.logger.debug(`Could not get USB mode: ${err}`);
-          // Fall back to generic USB-JTAG/OTG handling
-          usbMode = { mode: "usb-jtag-serial", uartNo: 0 };
-        }
-
-        // WDT reset is not needed for ESP32-C3
-        // WDT reset is supported by: ESP32-S2, ESP32-S3, ESP32-P4
-        // WDT reset is NOT supported by: ESP32-C5, ESP32-C6, ESP32-C61, ESP32-H2
-        const supportsWdtReset =
-          this.chipFamily === CHIP_FAMILY_ESP32S2 ||
-          this.chipFamily === CHIP_FAMILY_ESP32S3 ||
-          this.chipFamily === CHIP_FAMILY_ESP32P4 ||
-          this.chipFamily === CHIP_FAMILY_ESP32S31;
-
-        if (!supportsWdtReset) {
-          this.logger.debug(
-            `${this.chipName} does not support WDT reset - using classic reset instead`,
-          );
-
-          // Use classic reset for chips without WDT support
-          await this.hardResetToFirmware();
-          this.logger.debug("Classic reset to firmware complete");
-          return false; // Port stays open
-        }
-
-        // WDT reset is supported - proceed with WDT reset logic
-        this.logger.debug(
-          `${this.chipName} supports WDT reset - using WDT reset strategy`,
-        );
-
-        // CRITICAL: WDT register writes require ROM (not stub) and baudrate 115200
-
-        // If on stub, need to return to ROM first
-        if (this.IS_STUB) {
-          this.logger.debug("On stub - returning to ROM before WDT reset");
-
-          // Change baudrate back to ROM baudrate if needed
-          if (this.currentBaudRate !== ESP_ROM_BAUD) {
-            this.logger.debug(
-              `Changing baudrate from ${this.currentBaudRate} to ${ESP_ROM_BAUD}`,
-            );
-            await this.reconfigurePort(ESP_ROM_BAUD);
-            this.currentBaudRate = ESP_ROM_BAUD;
-            this.logger.debug("Baudrate changed to 115200");
-          }
-
-          // CRITICAL: Temporarily clear console mode flag so hardReset(true) works
-          const wasInConsoleMode = this._consoleMode;
-          this._consoleMode = false;
-
-          // Reset to bootloader (ROM)
-          await this.hardReset(true);
-          await sleep(200);
-
-          // Restore console mode flag
-          this._consoleMode = wasInConsoleMode;
-
-          // Sync with ROM
-          await this.sync();
-          this.IS_STUB = false;
-          this.logger.debug("Now on ROM");
-        } else {
-          // Even if not on stub, ensure baudrate is 115200 for WDT register writes
-          if (this.currentBaudRate !== ESP_ROM_BAUD) {
-            this.logger.debug(
-              `Not on stub, but baudrate is ${this.currentBaudRate} - changing to ${ESP_ROM_BAUD} for WDT reset`,
-            );
-            await this.reconfigurePort(ESP_ROM_BAUD);
-            this.currentBaudRate = ESP_ROM_BAUD;
-            this.logger.debug("Baudrate changed to 115200");
-          }
-        }
-
-        // S3/P4/S31 can retain the force-download flag across a
-        // USB-Serial/JTAG core reset, so clear it before firmware reset.
-        // Other supported chips keep the existing USB-OTG-only behavior.
-        const mustClearForceDownloadFlag =
-          usbMode.mode === "usb-otg" ||
-          this.chipFamily === CHIP_FAMILY_ESP32S3 ||
-          this.chipFamily === CHIP_FAMILY_ESP32P4 ||
-          this.chipFamily === CHIP_FAMILY_ESP32S31;
-        if (clearForceDownloadFlag && mustClearForceDownloadFlag) {
-          const flagCleared = await this._clearForceDownloadBootIfNeeded();
-          if (flagCleared) {
-            this.logger.debug("Force download boot flag cleared");
-          }
-        }
-
-        // Perform WDT reset to boot into firmware
-        await this.rtcWdtResetChipSpecific();
-        this.logger.debug("WDT reset performed - device will boot to firmware");
-
-        // Check if port will change after WDT reset
-        // USB-OTG (ESP32-S2/P4): Port always changes
-        // USB-JTAG/Serial (ESP32-S3/C3/C5/C6/C61/H2/P4): Port may change depending on platform
-        const portWillChange =
-          usbMode.mode === "usb-otg" || usbMode.mode === "usb-jtag-serial";
-
-        if (portWillChange) {
-          this.logger.debug(
-            `Port will change after WDT reset (${usbMode.mode}) - port reselection needed`,
-          );
-          return true;
-        }
-
-        return false;
-      } else {
+      if (!isUsbJtagOrOtg) {
         // External serial chip - use classic reset to firmware
         this.logger.debug(
           "External serial chip detected - using classic reset",
         );
-
         await this.hardResetToFirmware();
         this.logger.debug("Classic reset to firmware complete");
         return false;
       }
+
+      // Same per-chip decision as upstream esptool's hard_reset()
+      const plan = await this.planFirmwareReset(clearForceDownloadFlag);
+      this.logger.debug(
+        `${this.chipName} (${plan.usbMode}): ${plan.method} reset to firmware`,
+      );
+
+      if (plan.method === "watchdog") {
+        // Like esptool, write the watchdog registers through the loader that
+        // is running (ROM or stub) at the current baud rate.
+        await this.rtcWdtResetChipSpecific();
+        this.logger.debug("WDT reset performed - device will boot to firmware");
+        // Watchdog resets are only used in USB-OTG mode: the firmware
+        // enumerates its own USB device, so the port always changes.
+        return true;
+      }
+
+      // RTS reset: release reader/writer first to avoid stream abort errors
+      try {
+        await this.releaseReaderWriter();
+      } catch (err) {
+        this.logger.debug(
+          `Could not release reader/writer before classic reset: ${err}`,
+        );
+      }
+
+      // Whether the native USB port drops off the bus during the reset
+      // depends on chip, silicon revision, host OS and the firmware that
+      // boots, so observe it instead of guessing from the chip family.
+      // Listen before resetting: the disconnect can happen mid-sequence.
+      const portDropped = this.watchPortDisconnect();
+      await this.hardResetToFirmware(plan.usbTiming);
+      this.logger.debug("Classic reset to firmware complete");
+
+      let portChanges = await portDropped(USB_REENUMERATION_GRACE_MS);
+      this.logger.debug(
+        portChanges
+          ? `${this.chipName}: native USB port dropped during reset - port reselection needed`
+          : `${this.chipName}: native USB port stayed connected across reset`,
+      );
+
+      if (!portChanges && plan.usbMode === "usb-jtag-serial") {
+        // The core reset may have left a manually entered download mode in
+        // place: check, and leave it with a watchdog reset where possible.
+        const root = this._parent ?? this;
+        root.readLoop();
+        const droppedAfterWdt = this.watchPortDisconnect();
+        const wdtSent = await this.leaveDownloadModeIfStuck();
+        portChanges = await droppedAfterWdt(
+          wdtSent ? USB_REENUMERATION_GRACE_MS : 0,
+        );
+        // Console mode expects the streams to be free again
+        await this.releaseReaderWriter();
+      }
+      return portChanges;
     } catch (err) {
       this.logger.error(`Failed to reset to firmware mode: ${err}`);
       throw err;
@@ -2104,103 +2645,11 @@ export class ESPLoader extends EventTarget {
       // Use intelligent reset strategy based on USB connection type
       this.logger.debug("Resetting to firmware mode...");
 
-      // Match esptool: S3/P4/S31 force-download bits can survive
-      // USB-Serial/JTAG resets, so clear them before selecting the transport.
-      if (
-        this.chipFamily === CHIP_FAMILY_ESP32S3 ||
-        this.chipFamily === CHIP_FAMILY_ESP32P4 ||
-        this.chipFamily === CHIP_FAMILY_ESP32S31
-      ) {
-        try {
-          const flagCleared = await this._clearForceDownloadBootIfNeeded();
-          if (flagCleared) {
-            this.logger.debug("Force download boot flag cleared");
-          }
-        } catch (err) {
-          this.logger.debug(`Could not clear force download flag: ${err}`);
-        }
-      }
-
-      // Detect USB connection type to choose correct reset method
-      const isUsbJtagOrOtg = await this.detectUsbConnectionType();
-
-      if (isUsbJtagOrOtg) {
-        // USB-JTAG/OTG devices: Check if chip supports WDT reset
-        // Only S2, S3, P4 support WDT reset correctly
-        // C3, C5, C6, C61, H2 do NOT boot correctly after WDT reset
-        const supportsWdtReset =
-          this.chipFamily === CHIP_FAMILY_ESP32S2 ||
-          this.chipFamily === CHIP_FAMILY_ESP32S3 ||
-          this.chipFamily === CHIP_FAMILY_ESP32P4 ||
-          this.chipFamily === CHIP_FAMILY_ESP32S31;
-
-        if (supportsWdtReset) {
-          this.logger.debug("USB-JTAG/OTG detected - using WDT reset");
-
-          // Get USB mode details
-          let usbMode: {
-            mode: "uart" | "usb-jtag-serial" | "usb-otg";
-            uartNo: number;
-          };
-          try {
-            usbMode = await this.getUsbMode();
-            this.logger.debug(
-              `USB mode: ${usbMode.mode} (uartNo=${usbMode.uartNo})`,
-            );
-          } catch (err) {
-            this.logger.debug(`Could not get USB mode: ${err}`);
-            usbMode = { mode: "usb-jtag-serial", uartNo: 0 };
-          }
-
-          // S3/P4/S31 were cleared before transport detection; other chips
-          // keep the existing USB-OTG-only behavior.
-          if (
-            usbMode.mode === "usb-otg" &&
-            this.chipFamily !== CHIP_FAMILY_ESP32S3 &&
-            this.chipFamily !== CHIP_FAMILY_ESP32P4 &&
-            this.chipFamily !== CHIP_FAMILY_ESP32S31
-          ) {
-            try {
-              const flagCleared = await this._clearForceDownloadBootIfNeeded();
-              if (flagCleared) {
-                this.logger.debug("Force download boot flag cleared");
-              }
-            } catch (err) {
-              this.logger.debug(`Could not clear force download flag: ${err}`);
-            }
-          }
-
-          // Perform WDT reset
-          await this.rtcWdtResetChipSpecific();
-          this.logger.debug(`${this.chipName}: WDT reset to firmware complete`);
-          return;
-        } else {
-          // C3, C5, C6, etc. - use classic reset (like external serial chips)
-          this.logger.debug(
-            `${this.chipName} does not support WDT reset - using classic reset instead`,
-          );
-        }
-      } else {
-        // External serial chip: Use classic reset
-        this.logger.debug(
-          "External serial chip detected - using classic reset",
-        );
-      }
-
-      // Classic reset: used for external serial chips and USB-JTAG chips that do not support WDT reset
-      if (this.isWebUSB()) {
-        // WebUSB: Use longer delays for better compatibility
-        await this.setRTSWebUSB(true); // EN->LOW
-        await sleep(200);
-        await this.setRTSWebUSB(false);
-        await sleep(200);
-        this.logger.debug("Hard reset to firmware (WebUSB).");
-      } else {
-        // Web Serial: Standard reset
-        await this.setRTS(true); // EN->LOW
-        await sleep(100);
-        await this.setRTS(false);
-        this.logger.debug("Hard reset to firmware.");
+      const plan = await this.planFirmwareReset();
+      await this.executeFirmwareReset(plan);
+      this.logger.debug(`Hard reset to firmware (${plan.method}).`);
+      if (plan.method === "rts" && plan.usbMode === "usb-jtag-serial") {
+        await this.leaveDownloadModeIfStuck();
       }
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -2747,15 +3196,16 @@ export class ESPLoader extends EventTarget {
           !isCH343 &&
           typeof (this.port as WebUSBSerialPort).setBaudRate === "function"
         ) {
-          //          this.logger.log(
-          //            `[WebUSB] Changing baudrate to ${baud} using setBaudRate()...`,
-          //          );
-          await (this.port as WebUSBSerialPort).setBaudRate(baud);
-          //          this.logger.log(`[WebUSB] Baudrate changed to ${baud}`);
-
-          // Give the chip time to adjust to new baudrate
-          await sleep(100);
-          return;
+          try {
+            await (this.port as WebUSBSerialPort).setBaudRate(baud);
+            // Give the chip time to adjust to new baudrate
+            await sleep(100);
+            return;
+          } catch (err) {
+            this.logger.debug(
+              `[WebUSB] setBaudRate failed, falling back to close/reopen: ${err}`,
+            );
+          }
         } else if (isCH343) {
           //          this.logger.log(
           //            `[WebUSB] CH343 detected - using close/reopen for baudrate change`,
@@ -2764,7 +3214,6 @@ export class ESPLoader extends EventTarget {
       }
 
       // Web Serial or CH343: Close and reopen port
-      // Release persistent writer before closing
       if (this._writer) {
         try {
           this._writer.releaseLock();
@@ -2774,24 +3223,21 @@ export class ESPLoader extends EventTarget {
         this._writer = undefined;
       }
 
-      // SerialPort does not allow to be reconfigured while open so we close and re-open
-      // reader.cancel() causes the Promise returned by the read() operation running on
-      // the readLoop to return immediately with { value: undefined, done: true } and thus
-      // breaking the loop and exiting readLoop();
-      await this._reader?.cancel();
-      await this.port.close();
+      try {
+        await this.closeSerialPort();
+      } catch (err) {
+        // openPortWithRecovery() closes again before each retry
+        this.logger.debug(`Close during reconfigure failed: ${err}`);
+      }
 
-      // Reopen Port
-      await this.port.open({ baudRate: baud });
+      await this.openPortWithRecovery(baud);
 
-      // Clear buffer again
       await this.flushSerialBuffers();
 
-      // Restart Readloop
       this.readLoop();
-    } catch {
-      //      this.logger.error(`Reconfigure port error`);
-      //      throw new Error(`Unable to change the baud rate to ${baud}`);
+    } catch (err) {
+      this.logger.error(`Reconfigure port error: ${err}`);
+      throw new Error(`Unable to change the baud rate to ${baud}: ${err}`);
     } finally {
       // Always reset flag, even on error or early return
       this._isReconfiguring = false;
@@ -3509,66 +3955,28 @@ export class ESPLoader extends EventTarget {
       throw new Error("Cannot write during port reconfiguration");
     }
 
-    // Queue writes to prevent lock contention (critical for CP2102 on Windows)
-    this._writeChain = this._writeChain
-      .then(
-        async () => {
-          // Check if port is still writable before attempting write
-          if (!this.port.writable) {
-            throw new Error("Port became unavailable during write");
-          }
-
-          // Get or create persistent writer
-          if (!this._writer) {
-            try {
-              this._writer = this.port.writable.getWriter();
-            } catch (err) {
-              this.logger.error(`Failed to get writer: ${err}`);
-              throw err;
-            }
-          }
-
-          // Perform the write
-          await this._writer.write(new Uint8Array(data));
-        },
-        async () => {
-          // Previous write failed, but still attempt this write
-          this.logger.debug(
-            "Previous write failed, attempting recovery for current write",
-          );
-          if (!this.port.writable) {
-            throw new Error("Port became unavailable during write");
-          }
-
-          // Writer was likely cleaned up by previous error, create new one
-          if (!this._writer) {
-            try {
-              this._writer = this.port.writable.getWriter();
-            } catch (err) {
-              this.logger.debug(`Failed to get writer in recovery: ${err}`);
-              throw new Error("Cannot acquire writer lock");
-            }
-          }
-
-          await this._writer.write(new Uint8Array(data));
-        },
-      )
-      .catch((err) => {
-        this.logger.error(`Write error: ${err}`);
-        // Ensure writer is cleaned up on any error
-        if (this._writer) {
-          try {
-            this._writer.releaseLock();
-          } catch {
-            // Ignore release errors
-          }
-          this._writer = undefined;
+    const write = async () => {
+      if (!this.port.writable) {
+        throw new Error("Port became unavailable during write");
+      }
+      const writer = this.port.writable.getWriter();
+      this._writer = writer;
+      try {
+        await writer.write(new Uint8Array(data));
+      } finally {
+        try {
+          writer.releaseLock();
+        } finally {
+          if (this._writer === writer) this._writer = undefined;
         }
-        // Re-throw to propagate error
-        throw err;
-      });
+      }
+    };
 
-    // Always await the write chain to ensure errors are caught
+    this._writeChain = this._writeChain.then(write, write).catch((err) => {
+      this.logger.error(`Write error: ${err}`);
+      throw err;
+    });
+
     await this._writeChain;
   }
 
@@ -3577,77 +3985,77 @@ export class ESPLoader extends EventTarget {
       await this._parent.disconnect();
       return;
     }
-    if (!this.port.writable) {
-      //      this.logger.debug("Port already closed, skipping disconnect");
+    if (!this.port.writable && !this.port.readable) {
+      await this.stopReadLoop(false);
+      try {
+        await this.port.close();
+      } catch (err) {
+        // Best effort: the streams are already gone, nothing left to recover
+        if (this.isInvalidStateError(err)) {
+          this.logger.debug("Port is already closed");
+        } else {
+          this.logger.debug(`Port close error during disconnect: ${err}`);
+        }
+      } finally {
+        this.connected = false;
+      }
       return;
     }
 
-    // Wait for pending writes to complete
+    this._isReconfiguring = true;
     try {
-      await this._writeChain;
-    } catch {
-      //      this.logger.debug("Pending write error during disconnect");
-    }
-
-    // Release persistent writer before closing
-    if (this._writer) {
       try {
-        await this._writer.close();
-        this._writer.releaseLock();
-      } catch {
-        //        this.logger.debug("Writer close/release error");
+        const writeCompleted = await Promise.race([
+          this._writeChain.then(
+            () => true,
+            () => true,
+          ),
+          sleep(1000).then(() => false),
+        ]);
+        if (!writeCompleted) {
+          this.logger.debug(
+            "Incomplete write during disconnect: write deadline expired",
+          );
+          if (this._writer) {
+            try {
+              void this._writer
+                .abort(new Error("Write timed out during disconnect"))
+                .catch((err) => {
+                  this.logger.debug(`Writer abort error: ${err}`);
+                });
+            } catch (err) {
+              this.logger.debug(`Writer abort error: ${err}`);
+            }
+          }
+        }
+      } catch (err) {
+        this.logger.debug(`Pending write error during disconnect: ${err}`);
       }
-      this._writer = undefined;
-    } else {
-      // No persistent writer exists, close stream directly
-      // This path is taken when no writes have been queued
-      try {
-        const writer = this.port.writable.getWriter();
-        await writer.close();
-        writer.releaseLock();
-      } catch {
-        //        this.logger.debug("Direct writer close error");
+      if (this._writer) {
+        try {
+          this._writer.releaseLock();
+        } catch (err) {
+          this.logger.debug(`Writer release error during disconnect: ${err}`);
+        }
+        this._writer = undefined;
       }
-    }
-
-    await new Promise((resolve) => {
-      if (!this._reader) {
-        resolve(undefined);
-        return;
-      }
-
-      // Set a timeout to prevent hanging (important for node-usb)
-      const timeout = setTimeout(() => {
-        this.logger.debug("Disconnect timeout - forcing resolution");
-        resolve(undefined);
-      }, 1000);
-
-      this.addEventListener(
-        "disconnect",
-        () => {
-          clearTimeout(timeout);
-          resolve(undefined);
-        },
-        { once: true },
-      );
-
-      // Only cancel if reader is still active
-      try {
-        this._reader.cancel();
-      } catch {
-        // Reader already released, resolve immediately
-        clearTimeout(timeout);
-        resolve(undefined);
-      }
-    });
-    this.connected = false;
-
-    // Close the port (important for node-usb adapter)
-    try {
-      await this.port.close();
-      this.logger.debug("Port closed successfully");
+      await this.closeSerialPort(false, true);
     } catch (err) {
-      this.logger.debug(`Port close error: ${err}`);
+      // Disconnect is best effort: force-release everything and close once
+      // more so the port can be selected and opened again.
+      this.logger.debug(`Port close error during disconnect: ${err}`);
+      this.forceReleaseReader();
+      this.forceReleaseWriter();
+      try {
+        await this.port.close();
+      } catch (closeErr) {
+        if (!this.isInvalidStateError(closeErr)) {
+          this.logger.debug(`Forced port close failed: ${closeErr}`);
+        }
+      }
+    } finally {
+      this.connected = false;
+      this._isReconfiguring = false;
     }
   }
 
@@ -3663,10 +4071,37 @@ export class ESPLoader extends EventTarget {
     }
 
     // Wait for pending writes to complete
-    try {
-      await this._writeChain;
-    } catch {
-      //      this.logger.debug("Pending write error during release");
+    const writeCompleted = await Promise.race([
+      this._writeChain.then(
+        () => true,
+        () => true,
+      ),
+      sleep(1000).then(() => false),
+    ]);
+    if (!writeCompleted) {
+      this.logger.debug(
+        "Incomplete write during console release: write deadline expired",
+      );
+      if (this._writer) {
+        const abortCompleted = await Promise.race([
+          this._writer
+            .abort(new Error("Write timed out during console release"))
+            .then(
+              () => true,
+              (err) => {
+                this.logger.debug(`Writer abort error: ${err}`);
+                return true;
+              },
+            ),
+          sleep(1000).then(() => false),
+        ]);
+        if (!abortCompleted) {
+          this.logger.debug(
+            "Writer abort did not complete during console release - forcing release",
+          );
+          this.forceReleaseWriter();
+        }
+      }
     }
 
     // Release writer
@@ -3680,27 +4115,9 @@ export class ESPLoader extends EventTarget {
       this._writer = undefined;
     }
 
-    // Cancel reader - let readLoop's finally block handle releaseLock()
-    if (this._reader) {
-      try {
-        // Suppress disconnect event during console mode switching
-        this._suppressDisconnect = true;
-
-        // Cancel will cause readLoop to exit and call releaseLock() in its finally block
-        await this._reader.cancel();
-        this.logger.debug("Reader cancelled - waiting for readLoop to finish");
-
-        // CRITICAL: Wait a bit for readLoop's finally block to complete
-        // The finally block needs time to call releaseLock() and set _reader = undefined
-        // This is much faster than waiting for browser to unlock (just waiting for JS execution)
-        await sleep(50);
-
-        this.logger.debug("ReadLoop cleanup should be complete");
-      } catch (err) {
-        this.logger.debug(`Reader cancel error: ${err}`);
-      }
-      // Don't call releaseLock() or set _reader to undefined here
-      // Let readLoop's finally block handle it to avoid race conditions
+    if (!(await this.stopReadLoop(true))) {
+      // stopReadLoop() detached the loop and released its reader lock
+      this.logger.debug("Read loop detached for console mode");
     }
   }
 
@@ -3995,7 +4412,7 @@ export class ESPLoader extends EventTarget {
         return true; // port closed, caller must reopen
       }
 
-      // Port stayed open (e.g. C3/C5/C6/H2 classic reset)
+      // Port stayed connected across the reset
       await this._ensureStreamsReady();
       return false;
     } else {
@@ -4004,7 +4421,10 @@ export class ESPLoader extends EventTarget {
         await this.releaseReaderWriter();
         await sleep(100);
       } catch (err) {
-        this.logger.debug(`Failed to release locks: ${err}`);
+        // Recover: force-release the locks and continue with the reset
+        this.logger.debug(`Failed to release locks, forcing release: ${err}`);
+        this.forceReleaseWriter();
+        this.forceReleaseReader();
       }
 
       try {
@@ -4084,6 +4504,19 @@ export class ESPLoader extends EventTarget {
   }
 
   /**
+   * Tell the application that the device now has to be selected again.
+   * Dispatched on the ROM loader (the object connect() returns), like
+   * "disconnect", also when the call came through the stub.
+   */
+  private dispatchPortChange(reason: string, message: string): void {
+    (this._parent ?? this).dispatchEvent(
+      new CustomEvent("usb-otg-port-change", {
+        detail: { chipName: this.chipName, message, reason },
+      }),
+    );
+  }
+
+  /**
    * @name _resetToFirmwareIfNeeded
    * Reset device from bootloader to firmware when switching to console mode
    * Detects USB-JTAG/Serial and USB-OTG devices and performs appropriate reset
@@ -4121,18 +4554,22 @@ export class ESPLoader extends EventTarget {
 
       if (portWillChange) {
         this.logger.debug(
-          `${this.chipName}: Port will change after WDT reset - user must reselect port`,
+          `${this.chipName}: Port will change after reset - user must reselect port`,
         );
 
-        // Dispatch event to signal port change
-        this.dispatchEvent(
-          new CustomEvent("usb-otg-port-change", {
-            detail: {
-              chipName: this.chipName,
-              message: `${this.chipName} USB port changed after reset. Please select the new port.`,
-              reason: "wdt-reset-to-firmware",
-            },
-          }),
+        // Ensure the old port is closed before asking user to reselect
+        if (this.port && (this.port.readable || this.port.writable)) {
+          try {
+            await this.port.close();
+            this.logger.debug("Old port closed before reselection");
+          } catch (closeErr) {
+            this.logger.debug(`Could not close old port: ${closeErr}`);
+          }
+        }
+
+        this.dispatchPortChange(
+          "wdt-reset-to-firmware",
+          `${this.chipName} USB port changed after reset. Please select the new port.`,
         );
 
         return true;
@@ -4152,6 +4589,10 @@ export class ESPLoader extends EventTarget {
       if (isUsbJtagOrOtg) {
         this.logger.debug(
           "Forcing port reselection due to USB-JTAG/OTG reset failure",
+        );
+        this.dispatchPortChange(
+          "reset-to-firmware-failed",
+          `${this.chipName} USB port is no longer usable after the reset. Please select the port again.`,
         );
         return true;
       }
@@ -4180,6 +4621,8 @@ export class ESPLoader extends EventTarget {
       this.__inputBuffer = [];
       this.__inputBufferReadIndex = 0;
 
+      this._isReconfiguring = true;
+
       // Wait for pending writes to complete
       try {
         await this._writeChain;
@@ -4187,10 +4630,6 @@ export class ESPLoader extends EventTarget {
         this.logger.debug(`Pending write error during reconnect: ${err}`);
       }
 
-      // Block new writes during port close/open
-      this._isReconfiguring = true;
-
-      // Release persistent writer
       if (this._writer) {
         try {
           this._writer.releaseLock();
@@ -4200,40 +4639,17 @@ export class ESPLoader extends EventTarget {
         this._writer = undefined;
       }
 
-      // Cancel reader
-      if (this._reader) {
-        try {
-          await this._reader.cancel();
-        } catch (err) {
-          this.logger.debug(`Reader cancel error: ${err}`);
-        }
-        this._reader = undefined;
-      }
-
-      // Close port
       try {
-        await this.port.close();
-        this.logger.debug("Port closed");
+        await this.closeSerialPort();
       } catch (err) {
-        this.logger.debug(`Port close error: ${err}`);
+        // openPortWithRecovery() closes again before each retry
+        this.logger.debug(`Close during reconnect failed: ${err}`);
       }
 
       // Open the port
       this.logger.debug("Opening port...");
-      try {
-        await this.port.open({ baudRate: ESP_ROM_BAUD });
-        this.connected = true;
-        this.currentBaudRate = ESP_ROM_BAUD;
-      } catch (err) {
-        throw new Error(`Failed to open port: ${err}`);
-      }
-
-      // Verify port streams are available
-      if (!this.port.readable || !this.port.writable) {
-        throw new Error(
-          `Port streams not available after open (readable: ${!!this.port.readable}, writable: ${!!this.port.writable})`,
-        );
-      }
+      await this.openPortWithRecovery(ESP_ROM_BAUD);
+      this.currentBaudRate = ESP_ROM_BAUD;
 
       // Port is now open and ready - allow writes for initialization
       this._isReconfiguring = false;
@@ -4334,6 +4750,8 @@ export class ESPLoader extends EventTarget {
       this.__inputBuffer = [];
       this.__inputBufferReadIndex = 0;
 
+      this._isReconfiguring = true;
+
       // Wait for pending writes to complete
       try {
         await this._writeChain;
@@ -4341,10 +4759,6 @@ export class ESPLoader extends EventTarget {
         this.logger.debug(`Pending write error during reconnect: ${err}`);
       }
 
-      // Block new writes during port close/open
-      this._isReconfiguring = true;
-
-      // Release persistent writer
       if (this._writer) {
         try {
           this._writer.releaseLock();
@@ -4354,40 +4768,17 @@ export class ESPLoader extends EventTarget {
         this._writer = undefined;
       }
 
-      // Cancel reader
-      if (this._reader) {
-        try {
-          await this._reader.cancel();
-        } catch (err) {
-          this.logger.debug(`Reader cancel error: ${err}`);
-        }
-        this._reader = undefined;
-      }
-
-      // Close port
       try {
-        await this.port.close();
-        this.logger.debug("Port closed");
+        await this.closeSerialPort();
       } catch (err) {
-        this.logger.debug(`Port close error: ${err}`);
+        // openPortWithRecovery() closes again before each retry
+        this.logger.debug(`Close during reconnect failed: ${err}`);
       }
 
       // Open the port
       this.logger.debug("Opening port...");
-      try {
-        await this.port.open({ baudRate: ESP_ROM_BAUD });
-        this.connected = true;
-        this.currentBaudRate = ESP_ROM_BAUD;
-      } catch (err) {
-        throw new Error(`Failed to open port: ${err}`);
-      }
-
-      // Verify port streams are available
-      if (!this.port.readable || !this.port.writable) {
-        throw new Error(
-          `Port streams not available after open (readable: ${!!this.port.readable}, writable: ${!!this.port.writable})`,
-        );
-      }
+      await this.openPortWithRecovery(ESP_ROM_BAUD);
+      this.currentBaudRate = ESP_ROM_BAUD;
 
       // Port is now open and ready - allow writes for initialization
       this._isReconfiguring = false;
@@ -4478,15 +4869,9 @@ export class ESPLoader extends EventTarget {
         `${this.chipName}: Port changed. Please select the bootloader port.`,
       );
 
-      // Dispatch event to signal port change
-      this.dispatchEvent(
-        new CustomEvent("usb-otg-port-change", {
-          detail: {
-            chipName: this.chipName,
-            message: `${this.chipName}: Port changed. Please select the bootloader port.`,
-            reason: "exit-console-to-bootloader",
-          },
-        }),
+      this.dispatchPortChange(
+        "exit-console-to-bootloader",
+        `${this.chipName}: Port changed. Please select the bootloader port.`,
       );
 
       // Port will change, so return true to indicate manual reconnection needed
@@ -4566,6 +4951,13 @@ export class ESPLoader extends EventTarget {
       return;
     }
 
+    // A loop that does not stop in time is detached by stopReadLoop(), so it
+    // cannot corrupt the new port session's state.
+    if (!(await this.stopReadLoop(true))) {
+      this.logger.debug("Old read loop detached before port handoff");
+    }
+    this._readLoopFinished = undefined;
+
     this.port = newPort;
     this.connected = false;
     this.IS_STUB = false;
@@ -4574,7 +4966,10 @@ export class ESPLoader extends EventTarget {
     this.__totalBytesRead = 0;
 
     this.logger.debug("Opening bootloader port at 115200...");
-    await this.port.open({ baudRate: ESP_ROM_BAUD });
+    await this.port.open({
+      baudRate: ESP_ROM_BAUD,
+      bufferSize: SERIAL_BUFFER_SIZE,
+    });
     this.connected = true;
     this.currentBaudRate = ESP_ROM_BAUD;
 
@@ -4700,28 +5095,58 @@ export class ESPLoader extends EventTarget {
     // Flush serial buffers before flash read operation
     await this.flushSerialBuffers();
 
+    const flashReadTimeout =
+      !this.isWebUSB() &&
+      isWindowsRuntime() &&
+      this.port.getInfo().usbVendorId === 0x10c4
+        ? CP210X_WINDOWS_FLASH_READ_TIMEOUT
+        : FLASH_READ_TIMEOUT;
+
+    const readStartTime = Date.now();
+
     this.logger.log(
       `Reading ${size} bytes from flash at address 0x${addr.toString(16)}...`,
     );
 
     // Initialize adaptive speed multipliers for WebUSB devices
     if (this.isWebUSB()) {
+      // Check if running on Android (maxTransferSize=64) or Desktop (maxTransferSize=512)
+      const maxTransferSize =
+        (this.port as WebUSBSerialPort).maxTransferSize || 64;
+      const isAndroid = maxTransferSize === 64;
+      const baseBlockSize = Math.floor((maxTransferSize - 2) / 2);
+
       if (this._isCDCDevice) {
         // CDC devices (CH343): Start with maximum, adaptive adjustment enabled
-        this._adaptiveBlockMultiplier = 8; // blockSize = 248 bytes
-        this._adaptiveMaxInFlightMultiplier = 8; // maxInFlight = 248 bytes
+        // Initial values:
+        // - maxTransferSize 64 (Android, baseBlockSize=31): blockSize = 248 bytes (8 * 31), maxInFlight = 248 bytes (8 * 31)
+        // - maxTransferSize 512 (Desktop, baseBlockSize=255): blockSize = 2040 bytes (8 * 255), maxInFlight = 2040 bytes (8 * 255)
+        this._adaptiveBlockMultiplier = 8;
+        this._adaptiveMaxInFlightMultiplier = 8;
         this._consecutiveSuccessfulChunks = 0;
         this.logger.debug(
           `CDC device - Initialized: blockMultiplier=${this._adaptiveBlockMultiplier}, maxInFlightMultiplier=${this._adaptiveMaxInFlightMultiplier}`,
         );
       } else {
         // Non-CDC devices (CH340, CP2102): Fixed values, no adaptive adjustment
-        this._adaptiveBlockMultiplier = 1; // blockSize = 31 bytes (fixed)
-        this._adaptiveMaxInFlightMultiplier = 1; // maxInFlight = 31 bytes (fixed)
-        this._consecutiveSuccessfulChunks = 0;
-        this.logger.debug(
-          `Non-CDC device - Fixed values: blockSize=31, maxInFlight=31`,
-        );
+        if (isAndroid) {
+          // Android: Keep original values (maxTransferSize=64, baseBlockSize=31)
+          this._adaptiveBlockMultiplier = 1; // blockSize = 31 bytes (fixed)
+          this._adaptiveMaxInFlightMultiplier = 1; // maxInFlight = 31 bytes (fixed)
+          this._consecutiveSuccessfulChunks = 0;
+          this.logger.debug(
+            `Non-CDC device (Android) - Fixed values: blockSize=${baseBlockSize * this._adaptiveBlockMultiplier}, maxInFlight=${baseBlockSize * this._adaptiveMaxInFlightMultiplier}`,
+          );
+        } else {
+          // Desktop: Use maximum possible values (maxTransferSize=512, baseBlockSize=255)
+          // blockSize = 510 = 2 * 255, maxInFlight = 2040 = 8 * 255
+          this._adaptiveBlockMultiplier = 2; // blockSize = 510 bytes (2 * 255)
+          this._adaptiveMaxInFlightMultiplier = 8; // maxInFlight = 2040 bytes (8 * 255)
+          this._consecutiveSuccessfulChunks = 0;
+          this.logger.debug(
+            `Non-CDC device (Desktop) - Fixed values: blockSize=${baseBlockSize * this._adaptiveBlockMultiplier}, maxInFlight=${baseBlockSize * this._adaptiveMaxInFlightMultiplier}`,
+          );
+        }
       }
     }
 
@@ -4743,7 +5168,11 @@ export class ESPLoader extends EventTarget {
       CHUNK_SIZE = 0x40 * 0x1000;
     }
 
-    let allData = new Uint8Array(0);
+    // Preallocate the result buffer: growing it per chunk copies the whole
+    // result each time (O(n^2)) and causes GC stalls that starve the serial
+    // read loop on large reads.
+    const allData = new Uint8Array(size);
+    let allDataLength = 0;
     let currentAddr = addr;
     let remainingSize = size;
 
@@ -4756,7 +5185,8 @@ export class ESPLoader extends EventTarget {
 
       // Retry loop for this chunk
       while (!chunkSuccess && retryCount <= MAX_RETRIES) {
-        let resp = new Uint8Array(0);
+        const resp = new Uint8Array(chunkSize);
+        let respLength = 0;
 
         try {
           // Only log on first attempt or retries
@@ -4766,42 +5196,54 @@ export class ESPLoader extends EventTarget {
             );
           }
 
-          let packetSize: number;
-          let maxInFlightPackets: number;
+          let blockSize: number;
+          let maxInFlight: number;
 
           if (
             options?.blockSize !== undefined &&
             options?.maxInFlight !== undefined
           ) {
-            // READ_FLASH expects packet size and max in-flight packet count.
-            packetSize = options.blockSize;
-            maxInFlightPackets = options.maxInFlight;
+            // Use user-provided values if in advanced mode
+            blockSize = options.blockSize;
+            maxInFlight = options.maxInFlight;
             if (retryCount === 0) {
               this.logger.debug(
-                `Using custom parameters: packetSize=${packetSize}, maxInFlightPackets=${maxInFlightPackets}`,
+                `Using custom parameters: blockSize=${blockSize}, maxInFlight=${maxInFlight}`,
               );
             }
           } else if (this.isWebUSB()) {
-            // WebUSB (Android): Use a smaller packet size, but keep the protocol
-            // semantics aligned with esptool: packet size plus max in-flight count.
+            // WebUSB (Android): All devices use adaptive speed
+            // All have maxTransferSize=64, baseBlockSize=31
             const maxTransferSize =
               (this.port as WebUSBSerialPort).maxTransferSize || 64;
-            const basePacketSize = Math.floor((maxTransferSize - 2) / 2); // 31 bytes
-            packetSize = basePacketSize * this._adaptiveBlockMultiplier;
-            maxInFlightPackets = this._adaptiveMaxInFlightMultiplier;
+            const baseBlockSize = Math.floor((maxTransferSize - 2) / 2); // 31 bytes
+
+            // Use current adaptive multipliers (initialized at start of readFlash)
+            blockSize = baseBlockSize * this._adaptiveBlockMultiplier;
+            maxInFlight = baseBlockSize * this._adaptiveMaxInFlightMultiplier;
           } else {
-            // Web Serial (Desktop): Match esptool's default READ_FLASH protocol.
-            packetSize = FLASH_SECTOR_SIZE;
-            maxInFlightPackets = 64;
+            // Web Serial (Desktop): Use multiples of 63 for consistency
+            const base = 63;
+            blockSize = base * 65; // 63 * 65 = 4095 (close to 0x1000)
+            maxInFlight = base * 130; // 63 * 130 = 8190 (close to blockSize * 2)
           }
+
+          // The stub (legacy approach) interprets the 4th READ_FLASH parameter as
+          // max_unacked_packets (a packet count), not bytes. Convert accordingly.
+          const maxUnackedPackets = Math.max(
+            1,
+            Math.ceil(maxInFlight / blockSize),
+          );
 
           const pkt = pack(
             "<IIII",
             currentAddr,
             chunkSize,
-            packetSize,
-            maxInFlightPackets,
+            blockSize,
+            maxUnackedPackets,
           );
+
+          const chunkStartTime = Date.now();
 
           const [res] = await this.checkCommand(ESP_READ_FLASH, pkt);
 
@@ -4809,22 +5251,23 @@ export class ESPLoader extends EventTarget {
             throw new Error("Failed to read memory: " + res);
           }
 
-          while (resp.length < chunkSize) {
+          while (respLength < chunkSize) {
             // Read a SLIP packet
             let packet: number[];
             try {
-              packet = await this.readPacket(FLASH_READ_TIMEOUT);
+              packet = await this.readPacket(flashReadTimeout);
             } catch (err) {
               if (err instanceof SlipReadError) {
                 this.logger.debug(
-                  `${err.message} at byte 0x${resp.length.toString(16)}`,
+                  `${err.message} at byte 0x${respLength.toString(16)}`,
                 );
 
-                // Send empty SLIP frame to abort the stub's read operation
-                // The stub expects 4 bytes (ACK), if we send less it will break out
+                // Send a 1-byte SLIP frame to abort the stub's read operation.
+                // The stub checks ack_size == 4; a differently-sized frame
+                // causes it to break out of its send loop.
+                // (Empty frames 0xC0 0xC0 are silently ignored by the stub.)
                 try {
-                  // Send SLIP frame with no data (just delimiters)
-                  const abortFrame = [this.SLIP_END, this.SLIP_END]; // Empty SLIP frame
+                  const abortFrame = [this.SLIP_END, 0x00, this.SLIP_END];
                   await this.writeToStream(abortFrame);
                   this.logger.debug(`Sent abort frame to stub`);
 
@@ -4838,7 +5281,7 @@ export class ESPLoader extends EventTarget {
                 await this.drainInputBuffer(200);
 
                 // If we've read all the data we need, break
-                if (resp.length >= chunkSize) {
+                if (respLength >= chunkSize) {
                   break;
                 }
               }
@@ -4846,29 +5289,68 @@ export class ESPLoader extends EventTarget {
             }
 
             if (packet && packet.length > 0) {
-              const packetData = new Uint8Array(packet);
+              // Append to response (preallocated, no reallocation per packet)
+              const copyLength = Math.min(
+                packet.length,
+                chunkSize - respLength,
+              );
+              resp.set(
+                copyLength === packet.length
+                  ? packet
+                  : packet.slice(0, copyLength),
+                respLength,
+              );
+              respLength += copyLength;
 
-              // Append to response
-              const newResp = new Uint8Array(resp.length + packetData.length);
-              newResp.set(resp);
-              newResp.set(packetData, resp.length);
-              resp = newResp;
-
-              // READ_FLASH ACKs are sent after each received SLIP data packet and
-              // contain the total number of bytes received so far.
-              const ackData = pack("<I", resp.length);
+              // Send ACK after every packet (mirrors Python esptool behaviour).
+              // The stub (legacy approach) uses ACK count for flow-control; sending
+              // after each packet keeps the pipeline flowing without overwhelming
+              // the USB buffer.
+              const ackData = pack("<I", respLength);
               const slipEncodedAck = slipEncode(ackData);
               await this.writeToStream(slipEncodedAck);
             }
           }
 
+          // The stub sends a 16-byte MD5 digest of the chunk after the data.
+          // Verify it: a lost or corrupted byte must not be returned silently.
+          // Any failure throws SlipReadError so the chunk is re-read.
+          let digest: number[];
+          try {
+            digest = await this.readPacket(flashReadTimeout);
+          } catch (err) {
+            await this.drainInputBuffer(200);
+            throw new SlipReadError(
+              `Failed to read MD5 digest at 0x${currentAddr.toString(16)}: ${err instanceof Error ? err.message : err}`,
+            );
+          }
+          if (digest.length !== 16) {
+            await this.drainInputBuffer(200);
+            throw new SlipReadError(
+              `Expected 16-byte MD5 digest at 0x${currentAddr.toString(16)}, got ${digest.length} bytes`,
+            );
+          }
+          const expectedMd5 = hexFormatter(digest);
+          const actualMd5 = hexFormatter(Array.from(md5(resp)));
+          if (expectedMd5 !== actualMd5) {
+            const msg = `MD5 mismatch at 0x${currentAddr.toString(16)} (device ${expectedMd5}, received ${actualMd5})`;
+            this.logger.debug(msg);
+            throw new SlipReadError(msg);
+          }
+
           // Chunk read successfully - append to all data
-          const newAllData = new Uint8Array(allData.length + resp.length);
-          newAllData.set(allData);
-          newAllData.set(resp, allData.length);
-          allData = newAllData;
+          allData.set(resp, allDataLength);
+          allDataLength += respLength;
 
           chunkSuccess = true;
+
+          const chunkDuration = Date.now() - chunkStartTime;
+          const speedKBs = (respLength / 1024 / (chunkDuration / 1000)).toFixed(
+            1,
+          );
+          this.logger.debug(
+            `Chunk read took ${chunkDuration} ms (${respLength} bytes, ${speedKBs} KB/s)`,
+          );
 
           // ADAPTIVE SPEED ADJUSTMENT: Only for CDC devices
           // Non-CDC devices (CH340, CP2102) stay at fixed blockSize=31, maxInFlight=31
@@ -5005,16 +5487,26 @@ export class ESPLoader extends EventTarget {
 
       // Update progress (use empty array since we already appended to allData)
       if (onPacketReceived) {
-        onPacketReceived(new Uint8Array(chunkSize), allData.length, size);
+        onPacketReceived(new Uint8Array(chunkSize), allDataLength, size);
       }
 
       currentAddr += chunkSize;
       remainingSize -= chunkSize;
 
       this.logger.debug(
-        `Total progress: 0x${allData.length.toString(16)} from 0x${size.toString(16)} bytes`,
+        `Total progress: 0x${allDataLength.toString(16)} from 0x${size.toString(16)} bytes`,
       );
     }
+
+    const totalDuration = Date.now() - readStartTime;
+    const totalSpeedKBs = (
+      allData.length /
+      1024 /
+      (totalDuration / 1000)
+    ).toFixed(1);
+    this.logger.log(
+      `Read complete: ${allData.length} bytes in ${(totalDuration / 1000).toFixed(1)} s (${totalSpeedKBs} KB/s)`,
+    );
 
     return allData;
   }

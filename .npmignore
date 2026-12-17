@@ -7,6 +7,9 @@
 *.html
 *.svg
 
+# Exclude tests
+test/
+
 # Exclude Docker, VSC and CI folders
 .devcontainer/
 .vscode/

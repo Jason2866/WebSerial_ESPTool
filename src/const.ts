@@ -593,6 +593,11 @@ export const SYNC_TIMEOUT = 100; // timeout for syncing with bootloader in ms
 export const ERASE_REGION_TIMEOUT_PER_MB = 30000; // timeout (per megabyte) for erasing a region in ms
 export const MEM_END_ROM_TIMEOUT = 500;
 export const FLASH_READ_TIMEOUT = 100; // timeout for reading flash in ms
+// Web Serial receive buffer size. The browser default is only 255 bytes: during
+// high-baud flash reads any main-thread stall (GC, UI updates) fills it, the
+// browser stops draining the OS driver and USB-UART bridges without flow
+// control (CP210x, CH340, ...) drop bytes. A large buffer absorbs such stalls.
+export const SERIAL_BUFFER_SIZE = 1024 * 1024;
 
 /**
  * @name timeoutPerMb
