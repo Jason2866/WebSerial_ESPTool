@@ -1238,6 +1238,9 @@ export class ESPLoader extends EventTarget {
 
   private async stopReadLoop(suppressDisconnect: boolean): Promise<boolean> {
     const finished = this._readLoopFinished;
+    // Only act on the loop and reader present now: a replacement loop that
+    // starts while this stop is still waiting must not be detached.
+    const reader = this._reader;
     let cancelPromise: Promise<unknown> = Promise.resolve();
     if (this._reader) {
       try {
@@ -1257,7 +1260,7 @@ export class ESPLoader extends EventTarget {
         ),
         sleep(1000).then(() => false),
       ]);
-      if (!cancelDone) this.forceReleaseReader();
+      if (!cancelDone && this._reader === reader) this.forceReleaseReader();
       return cancelDone;
     }
 
@@ -1271,19 +1274,25 @@ export class ESPLoader extends EventTarget {
       ),
       sleep(1000).then(() => false),
     ]);
-    if (!stopped) {
-      // Recover instead of failing the operation: detach the stuck loop (it
-      // can no longer modify state), free the stream lock it holds so the
-      // port can be closed, and allow a fresh read loop to start.
-      this.logger.debug("Read loop did not stop in time - detaching it");
-      this._readLoopGeneration++;
-      if (this._readLoopFinished === finished) {
-        this._readLoopFinished = undefined;
-      }
-      this._suppressDisconnect = false;
-      this.forceReleaseReader();
+    if (stopped) return true;
+    if (this._reader === reader) this.forceReleaseReader();
+    if (this._readLoopFinished !== finished) {
+      // The loop ended; only its cancel() is still pending
+      return true;
     }
-    return stopped;
+    // Recover instead of failing the operation: detach the stuck loop (it
+    // can no longer modify state), free the stream lock it holds so the
+    // port can be closed, and allow a fresh read loop to start.
+    this.logger.debug("Read loop did not stop in time - detaching it");
+    this._readLoopGeneration++;
+    this._readLoopFinished = undefined;
+    this._suppressDisconnect = false;
+    if (!suppressDisconnect) {
+      // The detached loop can no longer report the end of the connection
+      this.connected = false;
+      this.dispatchEvent(new Event("disconnect"));
+    }
+    return false;
   }
 
   /**
@@ -2424,14 +2433,14 @@ export class ESPLoader extends EventTarget {
     }
 
     if (usesUsbOtg && family === CHIP_FAMILY_ESP32S31) {
-      let secureDownload = false;
+      // Watchdog only with a confirmed non-secure download mode
+      let nonSecure = false;
       try {
-        secureDownload =
-          ((await this.getSecurityInfo()).flags & (1 << 2)) !== 0;
+        nonSecure = ((await this.getSecurityInfo()).flags & (1 << 2)) === 0;
       } catch (err) {
         this.logger.debug(`Could not read security info: ${err}`);
       }
-      if (!secureDownload) {
+      if (nonSecure) {
         return { method: "watchdog", usbTiming: true, usbMode };
       }
     }
@@ -2509,7 +2518,10 @@ export class ESPLoader extends EventTarget {
         return false;
       }
     } catch (err) {
+      // Unknown security state: do not write the watchdog registers
       this.logger.debug(`Could not read security info: ${err}`);
+      this.logger.log(manualResetHint);
+      return false;
     }
 
     this.logger.log(
@@ -2585,7 +2597,12 @@ export class ESPLoader extends EventTarget {
       // boots, so observe it instead of guessing from the chip family.
       // Listen before resetting: the disconnect can happen mid-sequence.
       const portDropped = this.watchPortDisconnect();
-      await this.hardResetToFirmware(plan.usbTiming);
+      try {
+        await this.hardResetToFirmware(plan.usbTiming);
+      } catch (err) {
+        await portDropped(0); // stop watching
+        throw err;
+      }
       this.logger.debug("Classic reset to firmware complete");
 
       let portChanges = await portDropped(USB_REENUMERATION_GRACE_MS);
@@ -2598,15 +2615,21 @@ export class ESPLoader extends EventTarget {
       if (!portChanges && plan.usbMode === "usb-jtag-serial") {
         // The core reset may have left a manually entered download mode in
         // place: check, and leave it with a watchdog reset where possible.
+        // WebUSB does not replace the stream canceled above by itself
+        await this._ensureStreamsReady();
         const root = this._parent ?? this;
         root.readLoop();
         const droppedAfterWdt = this.watchPortDisconnect();
-        const wdtSent = await this.leaveDownloadModeIfStuck();
-        portChanges = await droppedAfterWdt(
-          wdtSent ? USB_REENUMERATION_GRACE_MS : 0,
-        );
-        // Console mode expects the streams to be free again
-        await this.releaseReaderWriter();
+        let wdtSent = false;
+        try {
+          wdtSent = await this.leaveDownloadModeIfStuck();
+        } finally {
+          portChanges = await droppedAfterWdt(
+            wdtSent ? USB_REENUMERATION_GRACE_MS : 0,
+          );
+          // Console mode expects the streams to be free again
+          await this.releaseReaderWriter();
+        }
       }
       return portChanges;
     } catch (err) {
@@ -3933,6 +3956,20 @@ export class ESPLoader extends EventTarget {
     }
   }
 
+  /** Bumped when a stalled write queue is abandoned. */
+  private __writeEpoch = 0;
+
+  /**
+   * Abandon a write queue whose write never finishes: later waits on the
+   * queue return, and writes still queued behind the stalled one are
+   * dropped instead of running in the next port session.
+   */
+  private retireWriteQueue(): void {
+    const root = this._parent ?? this;
+    root.__writeEpoch++;
+    root.__writeChain = Promise.resolve();
+  }
+
   private get _writeChain(): Promise<void> {
     return this._parent ? this._parent._writeChain : this.__writeChain;
   }
@@ -3955,7 +3992,12 @@ export class ESPLoader extends EventTarget {
       throw new Error("Cannot write during port reconfiguration");
     }
 
+    const root = this._parent ?? this;
+    const epoch = root.__writeEpoch;
     const write = async () => {
+      if (epoch !== root.__writeEpoch) {
+        throw new Error("Write dropped: the port session was reset");
+      }
       if (!this.port.writable) {
         throw new Error("Port became unavailable during write");
       }
@@ -4027,6 +4069,7 @@ export class ESPLoader extends EventTarget {
               this.logger.debug(`Writer abort error: ${err}`);
             }
           }
+          this.retireWriteQueue();
         }
       } catch (err) {
         this.logger.debug(`Pending write error during disconnect: ${err}`);
@@ -4102,6 +4145,7 @@ export class ESPLoader extends EventTarget {
           this.forceReleaseWriter();
         }
       }
+      this.retireWriteQueue();
     }
 
     // Release writer
@@ -5199,19 +5243,7 @@ export class ESPLoader extends EventTarget {
           let blockSize: number;
           let maxInFlight: number;
 
-          if (
-            options?.blockSize !== undefined &&
-            options?.maxInFlight !== undefined
-          ) {
-            // Use user-provided values if in advanced mode
-            blockSize = options.blockSize;
-            maxInFlight = options.maxInFlight;
-            if (retryCount === 0) {
-              this.logger.debug(
-                `Using custom parameters: blockSize=${blockSize}, maxInFlight=${maxInFlight}`,
-              );
-            }
-          } else if (this.isWebUSB()) {
+          if (this.isWebUSB()) {
             // WebUSB (Android): All devices use adaptive speed
             // All have maxTransferSize=64, baseBlockSize=31
             const maxTransferSize =
@@ -5228,11 +5260,26 @@ export class ESPLoader extends EventTarget {
             maxInFlight = base * 130; // 63 * 130 = 8190 (close to blockSize * 2)
           }
 
+          // User-provided values (advanced mode) replace each default
+          if (options?.blockSize !== undefined) blockSize = options.blockSize;
+          if (options?.maxInFlight !== undefined)
+            maxInFlight = options.maxInFlight;
+          if (
+            retryCount === 0 &&
+            (options?.blockSize !== undefined ||
+              options?.maxInFlight !== undefined)
+          ) {
+            this.logger.debug(
+              `Using custom parameters: blockSize=${blockSize}, maxInFlight=${maxInFlight}`,
+            );
+          }
+
           // The stub (legacy approach) interprets the 4th READ_FLASH parameter as
-          // max_unacked_packets (a packet count), not bytes. Convert accordingly.
+          // max_unacked_packets (a packet count), not bytes. Convert accordingly,
+          // without exceeding the byte budget (at least one packet).
           const maxUnackedPackets = Math.max(
             1,
-            Math.ceil(maxInFlight / blockSize),
+            Math.floor(maxInFlight / blockSize),
           );
 
           const pkt = pack(

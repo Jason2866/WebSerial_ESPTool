@@ -29,6 +29,8 @@ let chipFamilyBeforeConsole = null; // Store chipFamily before opening console
 let consoleResetHandler = null;
 let consoleCloseHandler = null;
 let firmwareMonitor = null; // Read-only view of the firmware output after "Run Firmware"
+const FIRMWARE_BAUD_RATE = 115200;
+const MAX_PENDING_LINE = 1024; // Show output without a newline after this many chars
 
 /**
  * Clear all cached data and state on disconnect
@@ -235,7 +237,8 @@ function initBaudRate() {
 }
 
 function logMsg(text) {
-  log.innerHTML += text + "<br>";
+  // One "\n" per entry, so the line count below sees every entry
+  log.insertAdjacentHTML("beforeend", text + "<br>\n");
 
   // Remove old log content
   if (log.textContent.split("\n").length > maxLogLength + 1) {
@@ -566,6 +569,9 @@ async function clickRunFirmware() {
   };
   loader.addEventListener("usb-otg-port-change", onPortChange);
 
+  // Baud rate the port runs at now (the stub's rate is kept on the loader)
+  const portBaudRate = loader.currentBaudRate;
+
   butRunFirmware.disabled = true;
   logMsg(`Resetting ${currentChipName ?? "the chip"} to run its firmware...`);
   let portChanged;
@@ -584,6 +590,10 @@ async function clickRunFirmware() {
     butRunFirmware.disabled = false;
   }
 
+  // A new connection may have started while the reset was settling
+  if (espStub !== stub) {
+    return;
+  }
   espStub = undefined;
   toggleUIConnected(false);
   clearAllCachedData();
@@ -600,7 +610,7 @@ async function clickRunFirmware() {
     return;
   }
   logMsg("The firmware is running.");
-  await startFirmwareMonitor(stub.port);
+  await startFirmwareMonitor(stub.port, portBaudRate);
 }
 
 /**
@@ -635,10 +645,19 @@ function escapeHtml(text) {
  * Show what the firmware prints on the port, until the user disconnects or
  * the port goes away. Read-only: nothing is sent to the device.
  */
-async function startFirmwareMonitor(port) {
+async function startFirmwareMonitor(port, portBaudRate = FIRMWARE_BAUD_RATE) {
+  // Firmware prints at 115200 baud; a port still at the flashing rate
+  // (USB-UART bridge) is reopened at that rate
+  if (port.readable && portBaudRate !== FIRMWARE_BAUD_RATE) {
+    try {
+      await port.close();
+    } catch (e) {
+      debugMsg("Port close error: " + e);
+    }
+  }
   if (!port.readable) {
     try {
-      await port.open({ baudRate: 115200 });
+      await port.open({ baudRate: FIRMWARE_BAUD_RATE });
     } catch (e) {
       errorMsg(`Could not open the port: ${e.message || e}`);
       return;
@@ -670,6 +689,10 @@ async function readFirmwareOutput(monitor) {
       pending = lines.pop();
       for (const line of lines) {
         logMsg(escapeHtml(line.replace(/\r$/, "")));
+      }
+      if (pending.length > MAX_PENDING_LINE) {
+        logMsg(escapeHtml(pending));
+        pending = "";
       }
     }
   } catch (e) {

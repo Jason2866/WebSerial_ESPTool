@@ -19,7 +19,7 @@ import {
   CHIP_FAMILY_ESP32S3,
   CHIP_FAMILY_ESP32S31,
 } from "../dist/web/index.js";
-import { startChip } from "./helpers/mock-port.mjs";
+import { startChip, wrapReadable } from "./helpers/mock-port.mjs";
 
 const USB_JTAG_SERIAL_PID = 0x1001;
 const WDT_ENABLE = (1 << 31) | (5 << 28) | (1 << 8) | 2;
@@ -139,6 +139,50 @@ test("Secure Download Mode: no watchdog reset, user hint", async () => {
   assert.ok(!writes.some((w) => w.value === WDT_ENABLE));
   assert.ok(logs.some((m) => /Press the EN\/RESET button/.test(m)));
   await loader.disconnect();
+});
+
+test("failed security query: no watchdog reset, user hint", async () => {
+  const { loader, writes, logs } = await startUsbJtagChip(
+    "ESP32-C3",
+    CHIP_FAMILY_ESP32C3,
+    { stuckInDownload: true },
+  );
+  loader.getSecurityInfo = async () => {
+    throw new Error("Timed out waiting for packet");
+  };
+  assert.equal(await loader.resetToFirmwareMode(), false);
+  assert.ok(!writes.some((w) => w.value === WDT_ENABLE));
+  assert.ok(logs.some((m) => /Press the EN\/RESET button/.test(m)));
+  await loader.disconnect();
+});
+
+test("WebUSB: streams are recreated before the download mode probe", async () => {
+  const ctx = await startUsbJtagChip("ESP32-C3", CHIP_FAMILY_ESP32C3, {
+    stuckInDownload: true,
+  });
+  const { port, loader } = ctx;
+  // The WebUSB adapter keeps a canceled stream until recreateStreams()
+  port.isWebUSB = true;
+  const order = [];
+  port.recreateStreams = async () => {
+    order.push("recreate");
+    port.readable = wrapReadable(
+      new ReadableStream({
+        start: (controller) => {
+          port.controller = controller;
+        },
+      }),
+      port,
+    );
+  };
+  const sync = loader._sync;
+  loader._sync = async () => {
+    order.push("probe");
+    return sync();
+  };
+
+  assert.equal(await loader.resetToFirmwareMode(), true);
+  assert.equal(order[0], "recreate", "fresh stream before the first probe");
 });
 
 test("port dropped during the RTS reset: no download mode probe", async () => {

@@ -173,7 +173,7 @@ connect(logger: Logger): Promise<ESPLoader>
 |-----------|------|-------------|
 | `logger` | `Logger` | Logger interface for output messages |
 
-**Returns:** `Promise<ESPLoader>` — A new ESPLoader instance on the opened port (115200 baud, 1 MiB receive buffer). Call `initialize()` next.
+**Returns:** `Promise<ESPLoader>` — A new ESPLoader instance on the selected port. If `connect()` opens the port, it uses 115200 baud and a 1 MiB receive buffer; a port that a custom `requestSerialPort()` returns already open keeps its settings. Call `initialize()` next.
 
 **Throws:**
 - `Error` if Web Serial API is not supported and no WebUSB polyfill is available.
@@ -267,8 +267,8 @@ async initialize(): Promise<void>
 | Port | Sequences |
 |------|-----------|
 | Espressif USB-Serial/JTAG (VID `0x303a`, PID `0x1001`) | USB-JTAG/Serial reset first, then the classic sequences |
-| USB-UART bridge (Web Serial) | UnixTight, UnixTight with extra delay, Classic, Classic with extra delay, then the USB-JTAG/Serial and inverted-signal fallbacks |
-| WebUSB (Android) | Adapter-specific sequences (CH34x, CP2102, ESP32-S2 CDC, …), then UnixTight and Classic with extra delay |
+| USB-UART bridge (Web Serial) | UnixTight, UnixTight with extra delay, Classic, Classic with extra delay, then the USB-JTAG/Serial fallback |
+| WebUSB (Android) | Adapter-specific sequences (CH34x, CP2102, ESP32-S2 CDC, …) including inverted-signal variants, then UnixTight and Classic with extra delay |
 
 - The extra delay is 550 ms instead of 50 ms, for boards with a large capacitor on EN.
 - At least 7 attempts are made (like esptool), cycling through the sequences when there are fewer.
@@ -768,7 +768,7 @@ async setBaudrate(baud: number): Promise<void>
 - Sends baudrate change command to chip
 - Closes and reopens serial port at new speed (WebUSB: changes the line coding, falls back to close/reopen)
 - Reopening is retried up to 3 times; stuck stream locks are force-released first
-- Throws only if the port cannot be reopened at all
+- Throws if the chip rejects or does not answer the baudrate command, or if the port cannot be reopened
 - Warns if baudrate exceeds USB-Serial chip capability
 
 **Example:**
@@ -1242,8 +1242,10 @@ esploader.addEventListener('usb-otg-port-change', (event) => {
 selectPortButton.addEventListener('click', async () => {
   dialog.close();
   const newPort = await navigator.serial.requestPort();
+  // Firmware port: open it and read its output
   await newPort.open({ baudRate: 115200 });
-  // firmware port: read its output; bootloader port: esploader.syncAndWdtReset(newPort)
+  // Bootloader port (exit-console-to-bootloader): pass it unopened instead,
+  // syncAndWdtReset() opens it itself: await esploader.syncAndWdtReset(newPort);
 });
 ```
 

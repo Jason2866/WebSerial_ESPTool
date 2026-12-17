@@ -172,6 +172,17 @@ describe(
       assert.ok(!wdtFired(sdm.writes, REG.S31_WDT_CONFIG0));
     });
 
+    test("ESP32-S31 USB-OTG: failed security query -> RTS reset, no watchdog", async () => {
+      const ctx = await startChip("ESP32-S31", CHIP_FAMILY_ESP32S31, {
+        usbProductId: OTG_PID[CHIP_FAMILY_ESP32S31],
+      });
+      ctx.loader.getSecurityInfo = async () => {
+        throw new Error("Timed out waiting for packet");
+      };
+      await ctx.loader.resetToFirmwareMode();
+      assert.ok(!wdtFired(ctx.writes, REG.S31_WDT_CONFIG0));
+    });
+
     test("ESP32-C5 USB-Serial/JTAG: RTS reset with USB timing (EN 200 ms)", async () => {
       const { port, loader } = await startChip(
         "ESP32-C5",
