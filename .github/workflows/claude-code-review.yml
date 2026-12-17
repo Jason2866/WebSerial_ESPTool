@@ -12,6 +12,9 @@ on:
 
 jobs:
   claude-review:
+    # Skip pushes by bots (e.g. the dist commit of build_upload.yml):
+    # claude-code-action refuses runs started by a non-human actor
+    if: github.event.sender.type != 'Bot'
     # Optional: Filter by PR author
     # if: |
     #   github.event.pull_request.user.login == 'external-contributor' ||
