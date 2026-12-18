@@ -132,6 +132,7 @@ import {
   ESP32P4_RTC_CNTL_SWD_WPROTECT_REG,
   ESP32P4_RTC_CNTL_SWD_WKEY,
   SlipReadError,
+  ManualResetRequiredError,
   ESP32S2_RTC_CNTL_WDTWPROTECT_REG,
   ESP32S2_RTC_CNTL_WDTCONFIG0_REG,
   ESP32S2_RTC_CNTL_WDTCONFIG1_REG,
@@ -2393,7 +2394,7 @@ export class ESPLoader extends EventTarget {
    *   RTS reset.
    */
   private async planFirmwareReset(clearForceDownloadFlag = true): Promise<{
-    method: "watchdog" | "rts";
+    method: "watchdog" | "rts" | "manual";
     usbTiming: boolean;
     usbMode: "uart" | "usb-jtag-serial" | "usb-otg";
   }> {
@@ -2441,6 +2442,13 @@ export class ESPLoader extends EventTarget {
           (strapReg & spiBootMask) === 0 &&
           (forceDlReg & forceDlMask) === 0
         ) {
+          // Deviation from esptool: download mode came from the BOOT button.
+          // On the ESP32-S2 neither reset leaves it (tested on hardware): the
+          // RTS reset boots into download mode again and the watchdog reset
+          // leaves the chip off the USB bus. Only RST or a power cycle helps.
+          if (isS2) {
+            return { method: "manual", usbTiming: true, usbMode };
+          }
           return { method: "watchdog", usbTiming: true, usbMode };
         }
       } catch (err) {
@@ -2553,7 +2561,7 @@ export class ESPLoader extends EventTarget {
   }
 
   private async executeFirmwareReset(plan: {
-    method: "watchdog" | "rts";
+    method: "watchdog" | "rts" | "manual";
     usbTiming: boolean;
   }): Promise<void> {
     if (plan.method === "watchdog") {
@@ -2593,6 +2601,12 @@ export class ESPLoader extends EventTarget {
       this.logger.debug(
         `${this.chipName} (${plan.usbMode}): ${plan.method} reset to firmware`,
       );
+
+      if (plan.method === "manual") {
+        throw new ManualResetRequiredError(
+          `${this.chipName} was started in download mode with the BOOT button held. Press its RESET button, or unplug it and plug it in again.`,
+        );
+      }
 
       if (plan.method === "watchdog") {
         // Like esptool, write the watchdog registers through the loader that
@@ -2654,7 +2668,9 @@ export class ESPLoader extends EventTarget {
       }
       return portChanges;
     } catch (err) {
-      this.logger.error(`Failed to reset to firmware mode: ${err}`);
+      if (!(err instanceof ManualResetRequiredError)) {
+        this.logger.error(`Failed to reset to firmware mode: ${err}`);
+      }
       throw err;
     }
   }
@@ -4647,6 +4663,11 @@ export class ESPLoader extends EventTarget {
         return false;
       }
     } catch (err) {
+      if (err instanceof ManualResetRequiredError) {
+        // Nothing was reset, the port is still fine
+        this.logger.debug(`Reset to firmware skipped: ${err.message}`);
+        throw err;
+      }
       this.logger.error(`Reset to firmware mode failed: ${err}`);
 
       // For USB-JTAG/OTG, the port is likely dead after a failed reset

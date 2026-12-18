@@ -5,6 +5,7 @@ import { ESPLoader } from "./esp_loader";
 
 export type { Logger } from "./const";
 export { ESPLoader } from "./esp_loader";
+export { ManualResetRequiredError, SlipReadError } from "./const";
 
 export {
   CHIP_FAMILY_ESP32,

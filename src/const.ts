@@ -828,6 +828,19 @@ export const getSpiFlashAddresses = (
   }
 };
 
+/**
+ * Thrown by resetToFirmware()/resetToFirmwareMode() when no software reset
+ * can bring the chip into its firmware, e.g. an ESP32-S2 on USB-OTG started
+ * in download mode with the BOOT button held. Only the RST button or a power
+ * cycle helps. The port stays usable; nothing was reset.
+ */
+export class ManualResetRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ManualResetRequiredError";
+  }
+}
+
 export class SlipReadError extends Error {
   constructor(message: string) {
     super(message);

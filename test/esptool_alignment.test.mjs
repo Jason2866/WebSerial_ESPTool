@@ -15,6 +15,7 @@ import {
   CHIP_FAMILY_ESP32S2,
   CHIP_FAMILY_ESP32S3,
   CHIP_FAMILY_ESP32S31,
+  ManualResetRequiredError,
 } from "../dist/web/index.js";
 import { startChip, startLoader } from "./helpers/mock-port.mjs";
 
@@ -91,8 +92,11 @@ describe(
       });
     }
 
-    test("ESP32-S2 USB-OTG, normal strap: watchdog reset, port changes", async () => {
-      const { loader, writes } = await startChip(
+    // Deviation from esptool (tested on hardware): download mode from the
+    // BOOT button cannot be left by any software reset on the S2, so no
+    // reset is sent and the caller is asked for a hardware reset.
+    test("ESP32-S2 USB-OTG, BOOT strap, no force-download: no reset, manual reset required", async () => {
+      const { port, loader, writes } = await startChip(
         "ESP32-S2",
         CHIP_FAMILY_ESP32S2,
         {
@@ -100,8 +104,21 @@ describe(
           registers: { [REG.S2_STRAP]: 0 },
         },
       );
-      assert.equal(await loader.resetToFirmwareMode(), true);
-      assert.ok(wdtFired(writes, REG.S2_WDT_CONFIG0));
+      const signalsBefore = port.signals.length;
+      await assert.rejects(
+        loader.resetToFirmwareMode(),
+        ManualResetRequiredError,
+      );
+      assert.ok(!wdtFired(writes, REG.S2_WDT_CONFIG0), "no watchdog reset");
+      assert.equal(port.signals.length, signalsBefore, "no line reset");
+    });
+
+    test("ESP32-S2 USB-OTG, BOOT strap: resetToFirmware() passes the error on", async () => {
+      const { loader } = await startChip("ESP32-S2", CHIP_FAMILY_ESP32S2, {
+        usbProductId: OTG_PID[CHIP_FAMILY_ESP32S2],
+        registers: { [REG.S2_STRAP]: 0 },
+      });
+      await assert.rejects(loader.resetToFirmware(), ManualResetRequiredError);
     });
 
     test("ESP32-S2 USB-OTG, SPI boot strap set: RTS reset with USB timing", async () => {
