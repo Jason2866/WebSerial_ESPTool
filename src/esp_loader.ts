@@ -617,7 +617,13 @@ export class ESPLoader extends EventTarget {
     };
   }
 
-  async initialize() {
+  /**
+   * @param options.noReset - Do not reset the chip, only sync with it
+   *   (esptool --before no-reset). For a chip that already waits in download
+   *   mode on a native USB-OTG port (e.g. ESP32-S2), where any reset makes the
+   *   device re-enumerate and the port disappear.
+   */
+  async initialize(options: { noReset?: boolean } = {}) {
     if (!this._parent) {
       this.__inputBuffer = [];
       this.__inputBufferReadIndex = 0;
@@ -656,8 +662,12 @@ export class ESPLoader extends EventTarget {
       this.readLoop();
     }
 
-    // Try to connect with different reset strategies
-    await this.connectWithResetStrategies();
+    if (options.noReset) {
+      await this.connectWithoutReset();
+    } else {
+      // Try to connect with different reset strategies
+      await this.connectWithResetStrategies();
+    }
 
     // Detect chip type
     await this.detectChip();
@@ -1758,6 +1768,17 @@ export class ESPLoader extends EventTarget {
    * Try different reset strategies to enter bootloader mode
    * Similar to esptool.py's connect() method with multiple reset strategies
    */
+  /**
+   * @name connectWithoutReset
+   * Sync with a chip that already waits in download mode, without touching
+   * DTR/RTS (esptool --before no-reset).
+   */
+  async connectWithoutReset(): Promise<void> {
+    this.logger.debug("Connecting without reset (no-reset)");
+    await this.sync();
+    this.logger.debug("Connected without reset");
+  }
+
   async connectWithResetStrategies() {
     const portInfo = this.port.getInfo();
     const isUSBJTAGSerial = portInfo.usbProductId === USB_JTAG_SERIAL_PID;
