@@ -28,6 +28,9 @@ let espLoaderBeforeConsole = null; // Store original ESPLoader before console
 let chipFamilyBeforeConsole = null; // Store chipFamily before opening console
 let consoleResetHandler = null;
 let consoleCloseHandler = null;
+let firmwareMonitor = null; // Read-only view of the firmware output after "Run Firmware"
+const FIRMWARE_BAUD_RATE = 115200;
+const MAX_PENDING_LINE = 1024; // Show output without a newline after this many chars
 
 /**
  * Clear all cached data and state on disconnect
@@ -53,6 +56,11 @@ const baudRates = [2000000, 1500000, 921600, 500000, 460800, 230400, 153600, 128
 const maxLogLength = 100;
 const log = document.getElementById("log");
 const butConnect = document.getElementById("butConnect");
+const butRunFirmware = document.getElementById("butRunFirmware");
+const portChangeModal = document.getElementById("portChangeModal");
+const portChangeMessage = document.getElementById("portChangeMessage");
+const butSelectFirmwarePort = document.getElementById("butSelectFirmwarePort");
+const butClosePortChange = document.getElementById("butClosePortChange");
 const baudRateSelect = document.getElementById("baudRate");
 const butClear = document.getElementById("butClear");
 const butErase = document.getElementById("butErase");
@@ -161,10 +169,24 @@ document.addEventListener("DOMContentLoaded", () => {
       debugMsg('Connection error: ' + e);
       errorMsg(e.message || e);
       if (espStub) {
-        await espStub.disconnect();
+        try {
+          await espStub.disconnect();
+        } catch (disconnectErr) {
+          debugMsg('Disconnect error: ' + disconnectErr);
+        }
+        espStub = undefined;
       }
       toggleUIConnected(false);
     });
+  });
+  butRunFirmware.addEventListener("click", () => {
+    clickRunFirmware().catch((e) => errorMsg(e.message || e));
+  });
+  butSelectFirmwarePort.addEventListener("click", () => {
+    selectFirmwarePort().catch((e) => errorMsg(e.message || e));
+  });
+  butClosePortChange.addEventListener("click", () => {
+    portChangeModal.classList.add("hidden");
   });
   butClear.addEventListener("click", clickClear);
   butErase.addEventListener("click", clickErase);
@@ -215,7 +237,8 @@ function initBaudRate() {
 }
 
 function logMsg(text) {
-  log.innerHTML += text + "<br>";
+  // One "\n" per entry, so the line count below sees every entry
+  log.insertAdjacentHTML("beforeend", text + "<br>\n");
 
   // Remove old log content
   if (log.textContent.split("\n").length > maxLogLength + 1) {
@@ -338,15 +361,27 @@ function parseFlashSize(sizeStr) {
  */
 async function clickConnect() {
   console.log('[clickConnect] Function called');
+
+  if (firmwareMonitor) {
+    await stopFirmwareMonitor();
+    return;
+  }
   
   if (espStub) {
     console.log('[clickConnect] Already connected, disconnecting...');
     // Remove disconnect event listener to prevent it from firing during manual disconnect
     if (espStub.handleDisconnect) {
-      espStub.removeEventListener("disconnect", espStub.handleDisconnect);
+      espStub.disconnectEventTarget?.removeEventListener(
+        "disconnect",
+        espStub.handleDisconnect,
+      );
     }
     
-    await espStub.disconnect();
+    try {
+      await espStub.disconnect();
+    } catch (e) {
+      errorMsg(`Disconnect error: ${e.message || e}`);
+    }
     try {
       await espStub.port?.close?.();
     } catch (e) {
@@ -505,7 +540,209 @@ async function clickConnect() {
     espStub = false;
   };
   espStub.handleDisconnect = handleDisconnect; // Store reference on espStub
-  espStub.addEventListener("disconnect", handleDisconnect);
+  // The read loop runs on the ROM loader (the stub's parent), so "disconnect"
+  // is dispatched there, not on espStub.
+  espStub.disconnectEventTarget = esploader;
+  esploader.addEventListener("disconnect", handleDisconnect);
+}
+
+/**
+ * @name clickRunFirmware
+ * Leave download mode and start the firmware. When the chip's native USB
+ * port re-enumerates (USB-OTG), the firmware shows up as a new port: Web
+ * Serial only opens the port picker from a click, so a dialog asks for it.
+ */
+async function clickRunFirmware() {
+  if (!espStub) {
+    return;
+  }
+  const stub = espStub;
+  // The ROM loader dispatches the events, also for calls made on the stub
+  const loader = stub.disconnectEventTarget ?? stub;
+  // Leaving download mode ends the session; the reset is no unexpected disconnect
+  if (stub.handleDisconnect) {
+    loader.removeEventListener("disconnect", stub.handleDisconnect);
+  }
+  let portChange = null;
+  const onPortChange = (e) => {
+    portChange = e.detail;
+  };
+  loader.addEventListener("usb-otg-port-change", onPortChange);
+
+  // Baud rate the port runs at now (the stub's rate is kept on the loader)
+  const portBaudRate = loader.currentBaudRate;
+
+  butRunFirmware.disabled = true;
+  logMsg(`Resetting ${currentChipName ?? "the chip"} to run its firmware...`);
+  let portChanged;
+  try {
+    portChanged = await stub.enterConsoleMode();
+  } catch (e) {
+    errorMsg(`Could not start the firmware: ${e.message || e}`);
+    try {
+      await stub.disconnect();
+    } catch (disconnectErr) {
+      debugMsg("Disconnect error: " + disconnectErr);
+    }
+    portChanged = undefined;
+  } finally {
+    loader.removeEventListener("usb-otg-port-change", onPortChange);
+    butRunFirmware.disabled = false;
+  }
+
+  // A new connection may have started while the reset was settling
+  if (espStub !== stub) {
+    return;
+  }
+  espStub = undefined;
+  toggleUIConnected(false);
+  clearAllCachedData();
+
+  if (portChanged === undefined) {
+    return;
+  }
+  if (portChanged) {
+    logMsg("The firmware is running. Its USB port has changed.");
+    portChangeMessage.textContent =
+      portChange?.message ??
+      `${currentChipName ?? "The chip"} USB port changed after the reset.`;
+    portChangeModal.classList.remove("hidden");
+    return;
+  }
+  logMsg("The firmware is running.");
+  await startFirmwareMonitor(stub.port, portBaudRate);
+}
+
+/**
+ * @name selectFirmwarePort
+ * Click handler of the port change dialog: let the user pick the new port.
+ */
+async function selectFirmwarePort() {
+  portChangeModal.classList.add("hidden");
+  let port;
+  try {
+    if (/Android/i.test(navigator.userAgent || "")) {
+      port = await WebUSBSerial.requestPort((...args) => logMsg(...args), true);
+    } else {
+      port = await navigator.serial.requestPort();
+    }
+  } catch (e) {
+    logMsg("No port selected.");
+    return;
+  }
+  await startFirmwareMonitor(port);
+}
+
+function escapeHtml(text) {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * @name startFirmwareMonitor
+ * Show what the firmware prints on the port, until the user disconnects or
+ * the port goes away. Read-only: nothing is sent to the device.
+ */
+async function startFirmwareMonitor(port, portBaudRate = FIRMWARE_BAUD_RATE) {
+  // Firmware prints at 115200 baud; a port still at the flashing rate
+  // (USB-UART bridge) is reopened at that rate
+  if (port.readable && portBaudRate !== FIRMWARE_BAUD_RATE) {
+    try {
+      await port.close();
+    } catch (e) {
+      debugMsg("Port close error: " + e);
+    }
+  }
+  if (!port.readable) {
+    try {
+      await port.open({ baudRate: FIRMWARE_BAUD_RATE });
+    } catch (e) {
+      errorMsg(`Could not open the port: ${e.message || e}`);
+      return;
+    }
+  }
+  const monitor = { port, reader: null, stopped: false, done: null };
+  firmwareMonitor = monitor;
+  butConnect.textContent = "Disconnect";
+  if (!showLog.checked) {
+    showLog.checked = true;
+    updateLogVisibility();
+  }
+  logMsg("Firmware output (Disconnect closes the port):");
+  monitor.done = readFirmwareOutput(monitor);
+}
+
+async function readFirmwareOutput(monitor) {
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    monitor.reader = monitor.port.readable.getReader();
+    while (!monitor.stopped) {
+      const { value, done } = await monitor.reader.read();
+      if (done) {
+        break;
+      }
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        logMsg(escapeHtml(line.replace(/\r$/, "")));
+      }
+      if (pending.length > MAX_PENDING_LINE) {
+        logMsg(escapeHtml(pending));
+        pending = "";
+      }
+    }
+  } catch (e) {
+    if (!monitor.stopped) {
+      errorMsg(`Firmware output stopped: ${e.message || e}`);
+    }
+  } finally {
+    try {
+      monitor.reader?.releaseLock();
+    } catch (e) {
+      // the stream is already gone
+    }
+    monitor.reader = null;
+  }
+  if (pending) {
+    logMsg(escapeHtml(pending));
+  }
+  // The port went away on its own (unplugged, reset): clean up
+  if (firmwareMonitor === monitor) {
+    firmwareMonitor = null;
+    try {
+      await monitor.port.close();
+    } catch (e) {
+      // already closed
+    }
+    logMsg("Port closed.");
+    toggleUIConnected(false);
+  }
+}
+
+async function stopFirmwareMonitor() {
+  const monitor = firmwareMonitor;
+  if (!monitor) {
+    return;
+  }
+  firmwareMonitor = null;
+  monitor.stopped = true;
+  try {
+    await monitor.reader?.cancel();
+  } catch (e) {
+    // the stream is already gone
+  }
+  await Promise.race([monitor.done, sleep(1000)]);
+  try {
+    await monitor.port.close();
+  } catch (e) {
+    debugMsg("Port close error: " + e);
+  }
+  logMsg("Port closed.");
+  toggleUIConnected(false);
 }
 
 /**
@@ -517,7 +754,11 @@ async function changeBaudRate() {
   if (espStub) {
     let baud = parseInt(baudRateSelect.value);
     if (baudRates.includes(baud)) {
-      await espStub.setBaudrate(baud);
+      try {
+        await espStub.setBaudrate(baud);
+      } catch (e) {
+        errorMsg(e.message || e);
+      }
     }
   }
 }
@@ -1113,6 +1354,7 @@ function toggleUIToolbar(show) {
     appDiv.classList.remove("connected");
   }
   butErase.disabled = !show;
+  butRunFirmware.classList.toggle("hidden", !show);
   butReadFlash.disabled = !show;
   butReadPartitions.disabled = !show;
 }

@@ -1,6 +1,6 @@
 /// <reference types="@types/w3c-web-serial" />
 
-import { ESP_ROM_BAUD, Logger } from "./const";
+import { ESP_ROM_BAUD, Logger, SERIAL_BUFFER_SIZE } from "./const";
 import { ESPLoader } from "./esp_loader";
 
 export type { Logger } from "./const";
@@ -80,7 +80,10 @@ export const connect = async (logger: Logger) => {
 
   // Only open if not already open (requestSerialPort may return an opened port)
   if (!port.readable || !port.writable) {
-    await port.open({ baudRate: ESP_ROM_BAUD });
+    await port.open({
+      baudRate: ESP_ROM_BAUD,
+      bufferSize: SERIAL_BUFFER_SIZE,
+    });
   }
 
   return new ESPLoader(port, logger);
@@ -94,7 +97,10 @@ export const connectWithPort = async (port: SerialPort, logger: Logger) => {
 
   // Check if port is already open, if not open it
   if (!port.readable || !port.writable) {
-    await port.open({ baudRate: ESP_ROM_BAUD });
+    await port.open({
+      baudRate: ESP_ROM_BAUD,
+      bufferSize: SERIAL_BUFFER_SIZE,
+    });
   }
 
   return new ESPLoader(port, logger);
